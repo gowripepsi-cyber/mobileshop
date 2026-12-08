@@ -174,6 +174,7 @@ class ItemAttributesManagerDialog(QDialog):
         self.cat_table.verticalHeader().setVisible(False)
         self.cat_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.cat_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.cat_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.cat_table.itemDoubleClicked.connect(lambda: self.edit_category())
         layout.addWidget(self.cat_table)
 
@@ -340,6 +341,7 @@ class ItemAttributesManagerDialog(QDialog):
         self.brand_table.verticalHeader().setVisible(False)
         self.brand_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.brand_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.brand_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.brand_table.itemDoubleClicked.connect(lambda: self.edit_brand())
         layout.addWidget(self.brand_table)
 
@@ -523,6 +525,7 @@ class ItemAttributesManagerDialog(QDialog):
         self.model_table.verticalHeader().setVisible(False)
         self.model_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.model_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.model_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.model_table.itemDoubleClicked.connect(lambda: self.edit_model())
         layout.addWidget(self.model_table)
 
@@ -1270,6 +1273,7 @@ class ProductsView(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.doubleClicked.connect(self.edit_product)
         layout.addWidget(self.table)
 

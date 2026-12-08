@@ -313,6 +313,7 @@ class ServiceJob(Base):
     technician = Column(String)
     status = Column(String, default='Received')  # Received, Under Repair, Ready, Delivered
     service_charge = Column(Float, default=0.0)
+    estimate_amount = Column(Float, default=0.0)
     advance_payment = Column(Float, default=0.0)
     total_amount = Column(Float, default=0.0)
     paid_amount = Column(Float, default=0.0)
@@ -337,7 +338,7 @@ class ServiceJob(Base):
     contractor_expense = relationship("Expense", foreign_keys=[contractor_expense_id])
     contractor_bank = relationship("BankAccount", foreign_keys=[contractor_bank_id])
 
-    @validates('service_charge', 'advance_payment', 'total_amount', 'paid_amount', 'balance', 'contractor_cost')
+    @validates('service_charge', 'estimate_amount', 'advance_payment', 'total_amount', 'paid_amount', 'balance', 'contractor_cost')
     def validate_service_job_amounts(self, key, value):
         if value is not None and value < 0:
             raise ValueError(f"Service job {key} cannot be negative ({value}).")

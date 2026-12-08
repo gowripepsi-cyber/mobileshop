@@ -784,7 +784,7 @@ class TestInventoryDB(unittest.TestCase):
         self.assertEqual(db_exp.amount, 15000.0)
         self.assertEqual(db_exp.payee, "Mr. Landlord")
 
-        db_cash = self.session.query(CashTransaction).filter_by(source_type='expense', source_id=exp.id).first()
+        db_cash = self.session.query(CashTransaction).filter_by(id=cash_tx.id).first()
         self.assertIsNotNone(db_cash)
         self.assertEqual(db_cash.amount, 15000.0)
         self.assertEqual(db_cash.transaction_type, 'out')
@@ -878,6 +878,76 @@ class TestInventoryDB(unittest.TestCase):
         self.session.delete(db_att)
         self.session.delete(db_staff)
         self.session.commit()
+
+    def test_15_service_estimate_and_supplier_gst(self):
+        import tempfile
+        from sqlalchemy import create_engine, text, inspect
+        import database
+
+        # 1. ServiceJob estimate_amount persistence & non-negative validation
+        job_num = "999998"
+        self.session.query(ServiceJob).filter_by(job_number=job_num).delete()
+        self.session.commit()
+
+        job = ServiceJob(
+            job_number=job_num,
+            customer_name="Estimate Test",
+            mobile="9000000001",
+            device_model="Test Laptop",
+            estimate_amount=1750.0,
+        )
+        self.session.add(job)
+        self.session.commit()
+
+        db_job = self.session.query(ServiceJob).filter_by(job_number=job_num).first()
+        self.assertIsNotNone(db_job)
+        self.assertEqual(db_job.estimate_amount, 1750.0)
+        with self.assertRaises(ValueError):
+            db_job.estimate_amount = -10.0
+
+        # 2. Supplier GSTIN persistence
+        supp = Supplier(name="Test GST Supplier", mobile="9000000002", gst="33AAAAC1234A1Z5")
+        self.session.add(supp)
+        self.session.commit()
+        db_supp = self.session.query(Supplier).filter_by(id=supp.id).first()
+        self.assertEqual(db_supp.gst, "33AAAAC1234A1Z5")
+
+        # Cleanup DB rows
+        self.session.delete(db_job)
+        self.session.delete(db_supp)
+        self.session.commit()
+
+        # 3. Migration adds estimate_amount on legacy service_jobs table
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_eng = create_engine(f"sqlite:///{os.path.join(tmp_dir, 'mig.db')}")
+            with tmp_eng.begin() as conn:
+                conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT, role TEXT, permissions TEXT)"))
+                conn.execute(text("CREATE TABLE suppliers (id INTEGER PRIMARY KEY, name TEXT, mobile TEXT, address TEXT, bank_name TEXT, account_number TEXT, ifsc_code TEXT, upi_id TEXT, outstanding_balance REAL, gst TEXT)"))
+                conn.execute(text("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, mobile TEXT, address TEXT, gst TEXT, outstanding_balance REAL)"))
+                conn.execute(text("CREATE TABLE products (id INTEGER PRIMARY KEY, product_code TEXT, name TEXT, category TEXT, brand TEXT, model TEXT, imei TEXT, purchase_price REAL, selling_price REAL, stock_qty REAL, low_stock_limit INTEGER, unit TEXT, sub_unit TEXT, unit_conversion_qty REAL)"))
+                conn.execute(text("CREATE TABLE payments (id INTEGER PRIMARY KEY, date DATE, party_type TEXT, party_id INTEGER, amount REAL, payment_mode TEXT, bank_id INTEGER, purchase_id INTEGER, sales_id INTEGER, job_id INTEGER, remarks TEXT)"))
+                conn.execute(text("CREATE TABLE bank_accounts (id INTEGER PRIMARY KEY, bank_name TEXT, account_name TEXT, account_number TEXT, account_type TEXT, balance REAL)"))
+                conn.execute(text("CREATE TABLE service_jobs (id INTEGER PRIMARY KEY, job_number TEXT UNIQUE, customer_name TEXT, mobile TEXT, device_model TEXT)"))
+                conn.execute(text("CREATE TABLE purchase_master (id INTEGER PRIMARY KEY, invoice_number TEXT UNIQUE, gst_enabled INTEGER, gst_type TEXT, taxable_amount REAL, total_cgst REAL, total_sgst REAL, total_igst REAL, total_gst REAL, godown_id INTEGER)"))
+                conn.execute(text("CREATE TABLE sales_master (id INTEGER PRIMARY KEY, invoice_number TEXT UNIQUE, gst_enabled INTEGER, gst_type TEXT, taxable_amount REAL, total_cgst REAL, total_sgst REAL, total_igst REAL, total_gst REAL, godown_id INTEGER)"))
+                conn.execute(text("CREATE TABLE purchase_items (id INTEGER PRIMARY KEY, gst_rate REAL, cgst_amount REAL, sgst_amount REAL, igst_amount REAL, tax_amount REAL, taxable_value REAL, base_qty REAL)"))
+                conn.execute(text("CREATE TABLE sales_items (id INTEGER PRIMARY KEY, gst_rate REAL, cgst_amount REAL, sgst_amount REAL, igst_amount REAL, tax_amount REAL, taxable_value REAL, base_qty REAL)"))
+                conn.execute(text("CREATE TABLE purchase_return_items (id INTEGER PRIMARY KEY, gst_rate REAL, cgst_amount REAL, sgst_amount REAL, igst_amount REAL, tax_amount REAL, taxable_value REAL)"))
+                conn.execute(text("CREATE TABLE sales_return_items (id INTEGER PRIMARY KEY, gst_rate REAL, cgst_amount REAL, sgst_amount REAL, igst_amount REAL, tax_amount REAL, taxable_value REAL)"))
+                conn.execute(text("CREATE TABLE existing_stock_master (id INTEGER PRIMARY KEY, godown_id INTEGER)"))
+                conn.execute(text("CREATE TABLE existing_stock_items (id INTEGER PRIMARY KEY, base_qty REAL)"))
+
+            orig_eng, orig_sess = database.engine, database.Session
+            try:
+                from sqlalchemy.orm import sessionmaker, scoped_session
+                database.engine = tmp_eng
+                database.Session = scoped_session(sessionmaker(bind=tmp_eng))
+                database.init_db()
+                cols = [c["name"] for c in inspect(tmp_eng).get_columns("service_jobs")]
+                self.assertIn("estimate_amount", cols)
+            finally:
+                database.engine, database.Session = orig_eng, orig_sess
+                tmp_eng.dispose()
 
 if __name__ == '__main__':
 

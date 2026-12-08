@@ -231,16 +231,7 @@ class PurchaseView(QWidget):
         item_row.setContentsMargins(0, 0, 0, 0)
         item_row.setSpacing(8)
 
-        # 1. Product Code (widened for comfortable code entry and full visibility)
-        self.product_code_input = QLineEdit()
-        self.product_code_input.setPlaceholderText("Code")
-        self.product_code_input.setStyleSheet(input_style)
-        self.product_code_input.returnPressed.connect(self.handle_product_code_entry)
-        self.product_code_input._skip_enter_nav = True
-        f_pcode = make_field("Product Code", self.product_code_input, width=135)
-        item_row.addWidget(f_pcode)
-
-        # 2. Item Name + Quick Add Button (Expanded across available space)
+        # 1. Item Name + Quick Add Button (Expanded across available space)
         self.product_combo = SearchableProductComboBox()
         self.product_combo.setPlaceholderText("Select / Search Product")
         self.product_combo.currentIndexChanged.connect(self.update_rate_on_product_change)
@@ -266,6 +257,15 @@ class PurchaseView(QWidget):
 
         f_pname = make_field("Item Name *", prod_item_widget)
         item_row.addWidget(f_pname, 1)
+
+        # 2. Serial Number (Product Code lookup, positioned between Item Name and Quantity)
+        self.product_code_input = QLineEdit()
+        self.product_code_input.setPlaceholderText("Serial No.")
+        self.product_code_input.setStyleSheet(input_style)
+        self.product_code_input.returnPressed.connect(self.handle_product_code_entry)
+        self.product_code_input._skip_enter_nav = True
+        f_pcode = make_field("Serial Number", self.product_code_input, width=135)
+        item_row.addWidget(f_pcode)
 
         # 3. Quantity
         self.qty_input = QDoubleSpinBox()
@@ -957,6 +957,8 @@ class PurchaseView(QWidget):
         else:
             text = self.product_code_input.text().strip()
         if not text:
+            self.qty_input.setFocus()
+            self.qty_input.selectAll()
             return
         code = text
         if " | " in text:
@@ -977,7 +979,7 @@ class PurchaseView(QWidget):
             self.qty_input.setFocus()
             self.qty_input.selectAll()
         else:
-            QMessageBox.warning(self, "Product Code Not Found", f"Product Code '{code}' Not Found.")
+            QMessageBox.warning(self, "Serial Number Not Found", f"Serial Number '{code}' Not Found.")
             self.product_code_input.selectAll()
             self.product_code_input.setFocus()
 
@@ -1006,13 +1008,13 @@ class PurchaseView(QWidget):
         if gst_active:
             self.table.setColumnCount(10)
             self.table.setHorizontalHeaderLabels([
-                "Code", "Name", "Category", 
+                "Serial No.", "Name", "Category", 
                 "Qty", "Unit", "Rate (₹)", "GST %", "Tax (₹)", "Total (₹)", "Action"
             ])
             header = self.table.horizontalHeader()
             header.setSectionResizeMode(QHeaderView.Interactive)
             header.setSectionResizeMode(1, QHeaderView.Stretch)
-            self.table.setColumnWidth(0, 62)   # Code
+            self.table.setColumnWidth(0, 85)   # Serial No.
             self.table.setColumnWidth(2, 76)   # Category
             self.table.setColumnWidth(3, 44)   # Qty
             self.table.setColumnWidth(4, 48)   # Unit
@@ -1021,24 +1023,24 @@ class PurchaseView(QWidget):
             self.table.setColumnWidth(7, 68)   # Tax (₹)
             self.table.setColumnWidth(8, 78)   # Total (₹)
             header.setSectionResizeMode(9, QHeaderView.Fixed)
-            self.table.setColumnWidth(9, 68)   # Action
+            self.table.setColumnWidth(9, 95)   # Action
         else:
             self.table.setColumnCount(8)
             self.table.setHorizontalHeaderLabels([
-                "Code", "Name", "Category", 
+                "Serial No.", "Name", "Category", 
                 "Qty", "Unit", "Rate (₹)", "Total (₹)", "Action"
             ])
             header = self.table.horizontalHeader()
             header.setSectionResizeMode(QHeaderView.Interactive)
             header.setSectionResizeMode(1, QHeaderView.Stretch)
-            self.table.setColumnWidth(0, 65)   # Code
+            self.table.setColumnWidth(0, 85)   # Serial No.
             self.table.setColumnWidth(2, 82)   # Category
             self.table.setColumnWidth(3, 46)   # Qty
             self.table.setColumnWidth(4, 52)   # Unit
             self.table.setColumnWidth(5, 76)   # Rate (₹)
             self.table.setColumnWidth(6, 82)   # Total (₹)
             header.setSectionResizeMode(7, QHeaderView.Fixed)
-            self.table.setColumnWidth(7, 68)   # Action
+            self.table.setColumnWidth(7, 95)   # Action
 
     def add_item_to_list(self):
         prod_idx = self.product_combo.currentIndex()
@@ -1548,11 +1550,11 @@ class PurchaseView(QWidget):
             # Items table
             items_table = QTableWidget()
             items_table.setColumnCount(5)
-            items_table.setHorizontalHeaderLabels(["Code", "Name", "Qty", "Rate (₹)", "Total (₹)"])
+            items_table.setHorizontalHeaderLabels(["Serial No.", "Name", "Qty", "Rate (₹)", "Total (₹)"])
             header = items_table.horizontalHeader()
             header.setSectionResizeMode(QHeaderView.Interactive)
             header.setSectionResizeMode(1, QHeaderView.Stretch)
-            items_table.setColumnWidth(0, 75)
+            items_table.setColumnWidth(0, 85)
             items_table.setColumnWidth(2, 60)
             items_table.setColumnWidth(3, 85)
             items_table.setColumnWidth(4, 90)

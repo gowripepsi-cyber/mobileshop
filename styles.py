@@ -298,7 +298,7 @@ QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
     min-height: 28px;
     color: #0f172a;
     selection-background-color: __THEME_PRIMARY__;
-    selection-color: #0f172a;
+    selection-color: __THEME_TEXT_PRIMARY__;
 }
 
 QLineEdit:hover, QPlainTextEdit:hover, QTextEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {
@@ -325,7 +325,7 @@ QComboBox {
     min-height: 28px;
     color: #0f172a;
     selection-background-color: __THEME_PRIMARY__;
-    selection-color: #0f172a;
+    selection-color: __THEME_TEXT_PRIMARY__;
 }
 
 QComboBox:editable {
@@ -443,7 +443,7 @@ QDateEdit, QDateTimeEdit {
     min-height: 28px;
     color: #0f172a;
     selection-background-color: __THEME_PRIMARY__;
-    selection-color: #0f172a;
+    selection-color: __THEME_TEXT_PRIMARY__;
 }
 
 QDateEdit:hover, QDateTimeEdit:hover {
@@ -845,7 +845,7 @@ QCalendarWidget QAbstractItemView {
     background-color: #ffffff;
     color: #0f172a;
     selection-background-color: __THEME_PRIMARY__;
-    selection-color: #0f172a;
+    selection-color: __THEME_TEXT_PRIMARY__;
 }
 
 QCalendarWidget QAbstractItemView::item {

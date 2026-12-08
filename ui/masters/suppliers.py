@@ -11,7 +11,7 @@ class SupplierDialog(QDialog):
         self.supplier = supplier
         self.initial_name = initial_name
         self.setWindowTitle("Edit Supplier" if supplier else "Add New Supplier")
-        self.setFixedSize(450, 490)
+        self.setFixedSize(450, 540)
         self.init_ui()
 
     def init_ui(self):
@@ -21,6 +21,8 @@ class SupplierDialog(QDialog):
         self.name_input = QLineEdit()
         self.mobile_input = QLineEdit()
         self.address_input = QLineEdit()
+        self.gst_input = QLineEdit()
+        self.gst_input.setPlaceholderText("e.g. 33AAAAA0000A1Z5")
         
         self.bank_name_input = QLineEdit()
         self.account_number_input = QLineEdit()
@@ -37,6 +39,7 @@ class SupplierDialog(QDialog):
         form_layout.addRow("Supplier Name *:", self.name_input)
         form_layout.addRow("Contact Number *:", self.mobile_input)
         form_layout.addRow("Address:", self.address_input)
+        form_layout.addRow("GSTIN (Optional):", self.gst_input)
         form_layout.addRow("Bank Name:", self.bank_name_input)
         form_layout.addRow("Account Number:", self.account_number_input)
         form_layout.addRow("IFSC Code:", self.ifsc_code_input)
@@ -62,6 +65,7 @@ class SupplierDialog(QDialog):
             self.name_input.setText(self.supplier.name)
             self.mobile_input.setText(self.supplier.mobile)
             self.address_input.setText(self.supplier.address or "")
+            self.gst_input.setText(self.supplier.gst or "")
             self.bank_name_input.setText(self.supplier.bank_name or "")
             self.account_number_input.setText(self.supplier.account_number or "")
             self.ifsc_code_input.setText(self.supplier.ifsc_code or "")
@@ -72,6 +76,7 @@ class SupplierDialog(QDialog):
         name = self.name_input.text().strip()
         mobile = self.mobile_input.text().strip()
         address = self.address_input.text().strip() or None
+        gst = self.gst_input.text().strip().upper() or None
         bank_name = self.bank_name_input.text().strip() or None
         account_number = self.account_number_input.text().strip() or None
         ifsc_code = self.ifsc_code_input.text().strip() or None
@@ -94,6 +99,7 @@ class SupplierDialog(QDialog):
                 supp.name = name
                 supp.mobile = mobile
                 supp.address = address
+                supp.gst = gst
                 supp.bank_name = bank_name
                 supp.account_number = account_number
                 supp.ifsc_code = ifsc_code
@@ -103,7 +109,7 @@ class SupplierDialog(QDialog):
                 self.saved_supplier_name = supp.name
             else:
                 new_supp = Supplier(
-                    name=name, mobile=mobile, address=address,
+                    name=name, mobile=mobile, address=address, gst=gst,
                     bank_name=bank_name, account_number=account_number,
                     ifsc_code=ifsc_code, upi_id=upi_id,
                     outstanding_balance=outstanding
@@ -135,7 +141,7 @@ class SuppliersView(QWidget):
         # Top search and buttons
         top_bar = QHBoxLayout()
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search suppliers by name or contact number...")
+        self.search_input.setPlaceholderText("Search suppliers by name, contact number, or GSTIN...")
         self.search_input.textChanged.connect(self.refresh_data)
         top_bar.addWidget(self.search_input, 4)
 
@@ -163,15 +169,16 @@ class SuppliersView(QWidget):
 
         # Table
         self.table = QTableWidget()
-        self.table.setColumnCount(7)
+        self.table.setColumnCount(8)
         self.table.setHorizontalHeaderLabels([
-            "ID", "Supplier Name", "Contact Number", "Address", "Bank Details", "UPI ID", "Outstanding Balance"
+            "ID", "Supplier Name", "Contact Number", "Address", "GSTIN", "Bank Details", "UPI ID", "Outstanding Balance"
         ])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.doubleClicked.connect(self.edit_supplier)
         layout.addWidget(self.table)
 
@@ -183,7 +190,8 @@ class SuppliersView(QWidget):
             if search_txt:
                 query = query.filter(
                     Supplier.name.like(f"%{search_txt}%") |
-                    Supplier.mobile.like(f"%{search_txt}%")
+                    Supplier.mobile.like(f"%{search_txt}%") |
+                    Supplier.gst.like(f"%{search_txt}%")
                 )
             suppliers = query.all()
 
@@ -193,6 +201,7 @@ class SuppliersView(QWidget):
                 self.table.setItem(i, 1, QTableWidgetItem(s.name))
                 self.table.setItem(i, 2, QTableWidgetItem(s.mobile))
                 self.table.setItem(i, 3, QTableWidgetItem(s.address or "-"))
+                self.table.setItem(i, 4, QTableWidgetItem(s.gst or "-"))
                 
                 # Bank Details
                 bank_info = "-"
@@ -201,16 +210,16 @@ class SuppliersView(QWidget):
                     acc_num = s.account_number or "N/A"
                     ifsc = f" (IFSC: {s.ifsc_code})" if s.ifsc_code else ""
                     bank_info = f"{bank_name} - {acc_num}{ifsc}"
-                self.table.setItem(i, 4, QTableWidgetItem(bank_info))
+                self.table.setItem(i, 5, QTableWidgetItem(bank_info))
                 
                 # UPI ID
-                self.table.setItem(i, 5, QTableWidgetItem(s.upi_id or "-"))
+                self.table.setItem(i, 6, QTableWidgetItem(s.upi_id or "-"))
                 
                 # Outstanding
                 bal_item = QTableWidgetItem(f"₹{format_inr(s.outstanding_balance)}")
                 if s.outstanding_balance > 0:
                     bal_item.setForeground(Qt.red)
-                self.table.setItem(i, 6, bal_item)
+                self.table.setItem(i, 7, bal_item)
 
         except Exception as e:
             print(f"Error loading suppliers: {e}")

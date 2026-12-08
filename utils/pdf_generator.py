@@ -847,14 +847,24 @@ def generate_service_pdf(service_data, file_path):
     story.append(info_table)
     story.append(Spacer(1, 14))
 
-    # 3. Summary / Totals block (Grand Total, Advance, Balance Due)
+    # 3. Summary / Totals block (Estimate, Grand Total, Advance, Balance Due)
+    est_amt = float(service_data.get('estimate_amount') or 0.0)
     adv_amt = float(service_data.get('advance_payment') or 0.0)
     total_paid = float(service_data.get('paid_amount') or 0.0)
     addl_paid = max(0.0, total_paid - adv_amt)
 
-    summary_data = [
-        [Paragraph("", style_sub), Paragraph("Grand Total:", style_bold), Paragraph(f"Rs. {format_inr(service_data['total_amount'])}", style_bold)]
-    ]
+    summary_data = []
+    if est_amt > 0:
+        summary_data.append([
+            Paragraph("", style_sub),
+            Paragraph("Estimate Amount:", style_bold),
+            Paragraph(f"Rs. {format_inr(est_amt)}", style_bold)
+        ])
+    summary_data.append([
+        Paragraph("", style_sub),
+        Paragraph("Grand Total:", style_bold),
+        Paragraph(f"Rs. {format_inr(service_data['total_amount'])}", style_bold)
+    ])
 
     if adv_amt > 0:
         summary_data.append([

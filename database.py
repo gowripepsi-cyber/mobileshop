@@ -382,6 +382,8 @@ def init_db():
     # Schema migration: check and add advance_payment, onsite installation, and contractor payout columns to service_jobs
     serv_cols = [c['name'] for c in inspector.get_columns('service_jobs')]
     with engine.begin() as conn:
+        if 'estimate_amount' not in serv_cols:
+            conn.execute(text("ALTER TABLE service_jobs ADD COLUMN estimate_amount REAL DEFAULT 0.0"))
         if 'advance_payment' not in serv_cols:
             conn.execute(text("ALTER TABLE service_jobs ADD COLUMN advance_payment REAL DEFAULT 0.0"))
         if 'job_type' not in serv_cols:

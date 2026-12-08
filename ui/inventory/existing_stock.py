@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QHeaderView, QMessageBox, QFrame, QTabWidget, QDialog,
     QFileDialog
 )
-from PySide6.QtCore import Qt, QDate
+from PySide6.QtCore import Qt, QDate, QTimer
 from utils.formatters import format_inr
 from database import Session, adjust_godown_stock, get_default_godown
 from models import Product, Category, Unit, ExistingStockMaster, ExistingStockItem, Godown
@@ -117,14 +117,7 @@ class ExistingStockView(QWidget):
         # Common input styling to guarantee EXACT same 36px height as Item Name combo box
         input_style = "min-height: 28px; padding: 2px 8px;"
 
-        # 1. Product Code (6 digits max)
-        self.product_code_input = QLineEdit()
-        self.product_code_input.setPlaceholderText("Code")
-        self.product_code_input.setStyleSheet(input_style)
-        self.product_code_input.returnPressed.connect(self.handle_product_code_entry)
-        self.product_code_input._skip_enter_nav = True
-
-        # 2. Category Filter (50% width increased: 160px)
+        # 1. Category Filter (50% width increased: 160px)
         self.category_combo = AutoClearSearchableComboBox()
         self.category_combo.setPlaceholderText("Category")
         self.category_combo.currentIndexChanged.connect(self.filter_products_by_category)
@@ -132,13 +125,20 @@ class ExistingStockView(QWidget):
         if self.category_combo.lineEdit():
             self.category_combo.lineEdit().textChanged.connect(self.filter_products_by_category)
 
-        # 3. Item Name + Quick Add Button
+        # 2. Item Name + Quick Add Button
         self.product_combo = SearchableProductComboBox()
         self.product_combo.setPlaceholderText("Select / Search Product")
         self.product_combo.currentIndexChanged.connect(self.update_fields_on_product_change)
         self.product_combo.currentTextChanged.connect(self.check_product_match)
         if self.product_combo.lineEdit():
             self.product_combo.lineEdit().textChanged.connect(self.check_product_match)
+
+        # 3. Serial Number (Product Code lookup, positioned between Item Name and Quantity)
+        self.product_code_input = QLineEdit()
+        self.product_code_input.setPlaceholderText("Serial No.")
+        self.product_code_input.setStyleSheet(input_style)
+        self.product_code_input.returnPressed.connect(self.handle_product_code_entry)
+        self.product_code_input._skip_enter_nav = True
 
         self.add_product_btn = QPushButton("+")
         self.add_product_btn.setToolTip("Add new product to master records")
@@ -214,19 +214,19 @@ class ExistingStockView(QWidget):
         btn_w_l.addWidget(lbl_spacer)
         btn_w_l.addWidget(self.add_item_btn)
 
-        f_code = make_field("Product Code", self.product_code_input, width=135)
         f_cat = make_field("Category", self.category_combo, width=160)
         f_prod = make_field("Item Name *", prod_widget)
         f_prod.setMinimumWidth(160)
+        f_code = make_field("Serial Number", self.product_code_input, width=135)
         f_stock = make_field("In-Stock", self.current_stock_lbl, width=65)
         f_qty = make_field("Qty *", self.qty_input, width=70)
         f_unit = make_field("Unit", self.unit_combo, width=85)
         f_rate = make_field("Cost Price (₹)", self.rate_input, width=90)
         f_sell = make_field("Selling Price (₹)", self.selling_price_input, width=90)
 
-        row_layout.addWidget(f_code)
         row_layout.addWidget(f_cat)
         row_layout.addWidget(f_prod, 1)  # Stretches to fill available space
+        row_layout.addWidget(f_code)
         row_layout.addWidget(f_stock)
         row_layout.addWidget(f_qty)
         row_layout.addWidget(f_unit)
@@ -258,7 +258,7 @@ class ExistingStockView(QWidget):
         self.table = QTableWidget()
         self.table.setColumnCount(11)
         self.table.setHorizontalHeaderLabels([
-            "#", "Product Code", "Item Name", "Category", "Current Stock",
+            "#", "Serial Number", "Item Name", "Category", "Current Stock",
             "Added Qty (+)", "New Stock", "Unit", "Cost Rate (₹)", "Selling Price (₹)", "Action"
         ])
         header = self.table.horizontalHeader()
@@ -266,7 +266,7 @@ class ExistingStockView(QWidget):
             header.setSectionResizeMode(c, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.Stretch)  # Item Name expands
         header.setSectionResizeMode(10, QHeaderView.Fixed)   # Action button
-        self.table.setColumnWidth(10, 75)
+        self.table.setColumnWidth(10, 115)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(40)
         table_layout.addWidget(self.table)
@@ -433,7 +433,11 @@ class ExistingStockView(QWidget):
             print(f"Error loading categories: {e}")
         finally:
             session.close()
+        self.category_combo.setCurrentIndex(0)
+        if self.category_combo.lineEdit():
+            self.category_combo.lineEdit().deselect()
         self.category_combo.blockSignals(False)
+        self.category_combo.update_completer()
 
     def load_units(self):
         self.unit_combo.blockSignals(True)
@@ -509,6 +513,8 @@ class ExistingStockView(QWidget):
         else:
             code = self.product_code_input.text().strip()
         if not code:
+            self.qty_input.setFocus()
+            self.qty_input.selectAll()
             return
         if " | " in code:
             code = code.split(" | ")[0].strip()
@@ -542,7 +548,7 @@ class ExistingStockView(QWidget):
             self.qty_input.setFocus()
             self.qty_input.selectAll()
         else:
-            QMessageBox.information(self, "Not Found", f"No product found with code '{code}'. You can select from Item Name or click '+' to add.")
+            QMessageBox.information(self, "Not Found", f"No product found with serial number '{code}'. You can select from Item Name or click '+' to add.")
 
     def update_fields_on_product_change(self):
         prod_id = self.product_combo.currentData()
@@ -910,7 +916,7 @@ class ExistingStockView(QWidget):
 
             table = QTableWidget()
             table.setColumnCount(7)
-            table.setHorizontalHeaderLabels(["#", "Product Code", "Product Name", "Quantity", "Unit", "Cost Rate (₹)", "Total (₹)"])
+            table.setHorizontalHeaderLabels(["#", "Serial Number", "Product Name", "Quantity", "Unit", "Cost Rate (₹)", "Total (₹)"])
             table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
             table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
             table.verticalHeader().setVisible(False)
@@ -1012,7 +1018,7 @@ class ExistingStockView(QWidget):
         try:
             import pandas as pd
             sample_data = {
-                "Product Code": ["PRD-1001", "PRD-1002", "PRD-1003"],
+                "Serial Number": ["PRD-1001", "PRD-1002", "PRD-1003"],
                 "Product Name": ["Samsung Galaxy A15 (Blue)", "iPhone 15 Screen Guard (2.5D)", "Type-C Fast Charging Cable 1M"],
                 "Category": ["Smartphones", "Accessories", "Cables"],
                 "Brand": ["Samsung", "Apple", "Boat"],
@@ -1054,7 +1060,7 @@ class ExistingStockView(QWidget):
             col_map = {}
             for col in df.columns:
                 c_clean = str(col).strip().lower().replace("_", " ")
-                if "code" in c_clean:
+                if "code" in c_clean or "serial" in c_clean:
                     col_map["code"] = col
                 elif "name" in c_clean or "item" in c_clean or "product" in c_clean:
                     col_map["name"] = col
@@ -1072,7 +1078,7 @@ class ExistingStockView(QWidget):
                     col_map["selling_price"] = col
 
             if "name" not in col_map and "code" not in col_map:
-                QMessageBox.warning(self, "Format Error", "The file must contain at least a 'Product Name' or 'Product Code' column.")
+                QMessageBox.warning(self, "Format Error", "The file must contain at least a 'Product Name' or 'Serial Number' column.")
                 return
 
             imported_count = 0

@@ -55,8 +55,8 @@ class JobCardDialog(QDialog):
         finally:
             session.close()
 
-        self.resize(560, 710)
-        self.setMinimumSize(520, 600)
+        self.resize(560, 755)
+        self.setMinimumSize(520, 640)
             
         self.init_ui()
 
@@ -183,13 +183,9 @@ class JobCardDialog(QDialog):
         self.inhouse_info_lbl.setWordWrap(True)
         tech_type_layout.addWidget(self.inhouse_info_lbl)
 
-        # Advance Payment (Rs.)
-        self.advance_payment_input = QLineEdit()
-        self.advance_payment_input.setPlaceholderText("Enter advance amount (optional)")
-        validator = QRegularExpressionValidator(QRegularExpression(r"^\d{0,9}(\.\d{0,2})?$"))
-        self.advance_payment_input.setValidator(validator)
-        self.advance_payment_input.setText("0.00")
-        self.advance_payment_input.setStyleSheet("font-size: 13px; font-weight: bold;")
+        # Estimate Amount & Advance Payment (Rs.)
+        self.estimate_amount_input = self._make_amount_input("Enter estimate amount (optional)")
+        self.advance_payment_input = self._make_amount_input("Enter advance amount (optional)")
         
         # Only show Job Status dropdown when editing an existing job card (new jobs are always 'Received' by default)
         if self.job:
@@ -209,6 +205,7 @@ class JobCardDialog(QDialog):
         form_layout.addRow("Work / Complaint details:", self.complaint_input)
         form_layout.addRow("Mechanic / Engineer:", self.technician_combo)
         form_layout.addRow("Engineer Type:", self.tech_type_widget)
+        form_layout.addRow("Estimate Amount (Rs.):", self.estimate_amount_input)
         form_layout.addRow("Advance Payment (Rs.):", self.advance_payment_input)
         if self.status_combo:
             form_layout.addRow("Job Status:", self.status_combo)
@@ -253,6 +250,8 @@ class JobCardDialog(QDialog):
             self.contractor_fee_input.setValue(float(getattr(self.job, 'contractor_cost', 0.0) or 0.0))
             self.contractor_paid_check.setChecked(bool(getattr(self.job, 'contractor_paid', False)))
 
+            est_val = getattr(self.job, 'estimate_amount', 0.0) or 0.0
+            self.estimate_amount_input.setText(f"{est_val:.2f}")
             adv_val = getattr(self.job, 'advance_payment', 0.0) or 0.0
             self.advance_payment_input.setText(f"{adv_val:.2f}")
             if self.status_combo:
@@ -492,6 +491,28 @@ class JobCardDialog(QDialog):
 
         return text
 
+    def _make_amount_input(self, placeholder):
+        """Create a validated 2-decimal currency input for job card amounts."""
+        field = QLineEdit()
+        field.setPlaceholderText(placeholder)
+        field.setValidator(QRegularExpressionValidator(QRegularExpression(r"^\d{0,9}(\.\d{0,2})?$"), field))
+        field.setText("0.00")
+        field.setStyleSheet("font-size: 13px; font-weight: bold;")
+        return field
+
+    def _parse_amount(self, widget, label):
+        """Parse and validate a non-negative amount field, returning None on error."""
+        text = widget.text().strip()
+        try:
+            val = float(text) if text else 0.0
+        except ValueError:
+            QMessageBox.warning(self, "Validation Error", f"Please enter a valid numeric {label}.")
+            return None
+        if val < 0:
+            QMessageBox.warning(self, "Validation Error", f"{label.capitalize()} cannot be negative.")
+            return None
+        return val
+
     def handle_save(self):
         job_num = self.job_num_input.text().strip()
         mobile = self.cust_mobile_input.text().strip()
@@ -534,16 +555,12 @@ class JobCardDialog(QDialog):
             QMessageBox.warning(self, "Validation Error", "Job ID must be exactly 6 digits.")
             return
 
-        # Advance payment validation
-        adv_text = self.advance_payment_input.text().strip()
-        try:
-            adv_val = float(adv_text) if adv_text else 0.0
-        except ValueError:
-            QMessageBox.warning(self, "Validation Error", "Please enter a valid numeric advance payment amount.")
+        est_val = self._parse_amount(self.estimate_amount_input, "estimate amount")
+        if est_val is None:
             return
 
-        if adv_val < 0:
-            QMessageBox.warning(self, "Validation Error", "Advance payment cannot be negative.")
+        adv_val = self._parse_amount(self.advance_payment_input, "advance payment amount")
+        if adv_val is None:
             return
 
         if adv_val > 50000:
@@ -623,6 +640,7 @@ class JobCardDialog(QDialog):
                 db_job.customer_address = cust_address
                 db_job.technician_type = tech_type
                 db_job.contractor_cost = contractor_cost
+                db_job.estimate_amount = est_val
                 if contractor_paid and not db_job.contractor_paid:
                     db_job.contractor_paid = True
                     if immediate_expense_id:
@@ -688,6 +706,7 @@ class JobCardDialog(QDialog):
                     job_number=job_num, customer_name=name, mobile=mobile,
                     device_model=model, imei=imei, complaint=complaint,
                     technician=tech, status=status,
+                    estimate_amount=est_val,
                     advance_payment=adv_val,
                     paid_amount=adv_val,
                     total_amount=0.0,
@@ -992,6 +1011,12 @@ class BillingDialog(QDialog):
         totals_form = QFormLayout()
         totals_form.setSpacing(4)
         
+        est_amt_val = float(getattr(self.job, 'estimate_amount', 0.0) or 0.0)
+        if est_amt_val > 0:
+            est_lbl = QLabel(f"₹{format_inr(est_amt_val)}")
+            est_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #4338ca;")
+            totals_form.addRow("Estimate Amount:", est_lbl)
+
         self.parts_cost_lbl = QLabel("₹0.00")
         self.parts_cost_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #0f172a;")
         totals_form.addRow("Spare Parts Total Cost:", self.parts_cost_lbl)
@@ -2048,6 +2073,7 @@ class ServicesView(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(54)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.doubleClicked.connect(self.edit_job)
         
         # Allow clicking column headers to sort quickly
@@ -2679,11 +2705,22 @@ class ServicesView(QWidget):
             totals_box.setHorizontalSpacing(24)
             totals_box.setVerticalSpacing(6)
 
+            est_amt = float(getattr(job, 'estimate_amount', 0.0) or 0.0)
             adv_amt = float(getattr(job, 'advance_payment', 0.0) or 0.0)
             total_paid = float(job.paid_amount or 0.0)
             addl_paid = max(0.0, total_paid - adv_amt)
 
             row_idx = 0
+            if est_amt > 0:
+                tot_lbl_est = QLabel("Estimate Amount:")
+                tot_lbl_est.setStyleSheet("font-size: 12px; font-weight: bold; color: #4338ca;")
+                tot_val_est = QLabel(f"₹{format_inr(est_amt)}")
+                tot_val_est.setStyleSheet("font-size: 12px; font-weight: bold; color: #4338ca;")
+                tot_val_est.setAlignment(Qt.AlignRight)
+                totals_box.addWidget(tot_lbl_est, row_idx, 0)
+                totals_box.addWidget(tot_val_est, row_idx, 1)
+                row_idx += 1
+
             tot_lbl1 = QLabel("Grand Total:")
             tot_lbl1.setStyleSheet("font-size: 12px; font-weight: bold; color: #1e1b4b;")
             tot_val1 = QLabel(f"₹{format_inr(job.total_amount)}")
@@ -2902,6 +2939,7 @@ class ServicesView(QWidget):
                 "status": job.status,
                 "technician": job.technician,
                 "service_charge": job.service_charge,
+                "estimate_amount": float(getattr(job, 'estimate_amount', 0.0) or 0.0),
                 "advance_payment": float(getattr(job, 'advance_payment', 0.0) or 0.0),
                 "parts": pdf_parts,
                 "payments": pdf_payments,

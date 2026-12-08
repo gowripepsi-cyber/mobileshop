@@ -516,6 +516,7 @@ class PurchaseOrderDialog(QDialog):
             cats = session.query(Category).order_by(Category.name).all()
             for c in cats:
                 self.add_cat_combo.addItem(c.name, c.id)
+            self.add_cat_combo.update_completer()
 
             # Products
             self.products_cache.clear()

@@ -211,6 +211,8 @@ class EnterNavigationFilter(QObject):
                 return super().eventFilter(obj, event)
 
             target = QApplication.focusWidget() or obj
+            if obj is not target:
+                return super().eventFilter(obj, event)
             button = target if isinstance(target, (QPushButton, QToolButton)) else None
             if not button and target and isinstance(getattr(target, 'parent', lambda: None)(), (QPushButton, QToolButton)):
                 button = target.parent()
@@ -358,9 +360,11 @@ class SearchableComboBox(QComboBox):
         if self.lineEdit():
             self.lineEdit().installEventFilter(self)
             self.lineEdit().textEdited.connect(self.on_text_changed)
+        self.update_completer()
         
     def update_completer(self):
         completer = QCompleter(self.model(), self)
+        completer.setCompletionMode(QCompleter.PopupCompletion)
         completer.setFilterMode(Qt.MatchContains)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
         completer.activated[str].connect(self._on_completer_activated)
@@ -651,6 +655,7 @@ class AutoClearSearchableComboBox(SearchableComboBox):
         self.setLineEdit(custom_line_edit)
         self.lineEdit().installEventFilter(self)
         self.lineEdit().textEdited.connect(self.on_text_changed)
+        self.update_completer()
 
 
 class SearchableProductComboBox(AutoClearSearchableComboBox):

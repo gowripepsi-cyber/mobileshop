@@ -205,29 +205,29 @@ class SalesReturnEntryWidget(QWidget):
         item_row.setContentsMargins(0, 0, 0, 0)
         item_row.setSpacing(8)
 
-        # 1. Product Code (widened for comfortable code entry and full visibility)
-        self.product_code_input = QLineEdit()
-        self.product_code_input.setPlaceholderText("Code")
-        self.product_code_input.setStyleSheet(input_style)
-        self.product_code_input.returnPressed.connect(self.handle_product_code_entry)
-        self.product_code_input._skip_enter_nav = True
-        f_pcode = make_field("Product Code", self.product_code_input, width=135)
-        item_row.addWidget(f_pcode)
-
-        # 2. Category Filter (160px width)
+        # 1. Category Filter (160px width)
         self.category_combo = QComboBox()
         self.category_combo.setStyleSheet(input_style)
         self.category_combo.currentIndexChanged.connect(self.filter_products_by_category)
         f_pcat = make_field("Category", self.category_combo, width=160)
         item_row.addWidget(f_pcat)
 
-        # 3. Product Combo
+        # 2. Product Combo
         self.product_combo = QComboBox()
         self.product_combo.setPlaceholderText("Select Product")
         self.product_combo.setStyleSheet(input_style)
         self.product_combo.currentIndexChanged.connect(self.update_rate_on_product_change)
         f_pprod = make_field("Product Name *", self.product_combo)
         item_row.addWidget(f_pprod, 1)
+
+        # 3. Serial Number (Product Code lookup, positioned between Product Name and Quantity)
+        self.product_code_input = QLineEdit()
+        self.product_code_input.setPlaceholderText("Serial No.")
+        self.product_code_input.setStyleSheet(input_style)
+        self.product_code_input.returnPressed.connect(self.handle_product_code_entry)
+        self.product_code_input._skip_enter_nav = True
+        f_pcode = make_field("Serial Number", self.product_code_input, width=135)
+        item_row.addWidget(f_pcode)
 
         # 4. Quantity
         self.qty_input = QSpinBox()
@@ -283,7 +283,7 @@ class SalesReturnEntryWidget(QWidget):
 
         # Table
         self.table = QTableWidget()
-        header_labels = ["Code", "Name", "Qty", "Rate (₹)", "Total (₹)", "Action"]
+        header_labels = ["Serial No.", "Name", "Qty", "Rate (₹)", "Total (₹)", "Action"]
         self.table.setColumnCount(len(header_labels))
         for col, label in enumerate(header_labels):
             h_item = QTableWidgetItem(label)
@@ -497,6 +497,8 @@ class SalesReturnEntryWidget(QWidget):
         else:
             text = self.product_code_input.text().strip()
         if not text:
+            self.qty_input.setFocus()
+            self.qty_input.selectAll()
             return
         code = text
         if " | " in text:
@@ -525,7 +527,7 @@ class SalesReturnEntryWidget(QWidget):
             self.qty_input.setFocus()
             self.qty_input.selectAll()
         else:
-            QMessageBox.warning(self, "Product Code Not Found", f"Product Code '{code}' Not Found.")
+            QMessageBox.warning(self, "Serial Number Not Found", f"Serial Number '{code}' Not Found.")
             self.product_code_input.selectAll()
             self.product_code_input.setFocus()
 
@@ -1120,11 +1122,11 @@ class SalesReturnHistoryWidget(QWidget):
 
             items_table = QTableWidget()
             items_table.setColumnCount(5)
-            items_table.setHorizontalHeaderLabels(["Code", "Name", "Qty", "Rate (₹)", "Total (₹)"])
+            items_table.setHorizontalHeaderLabels(["Serial No.", "Name", "Qty", "Rate (₹)", "Total (₹)"])
             header = items_table.horizontalHeader()
             header.setSectionResizeMode(QHeaderView.Interactive)
             header.setSectionResizeMode(1, QHeaderView.Stretch)
-            items_table.setColumnWidth(0, 75)
+            items_table.setColumnWidth(0, 85)
             items_table.setColumnWidth(2, 60)
             items_table.setColumnWidth(3, 85)
             items_table.setColumnWidth(4, 90)
