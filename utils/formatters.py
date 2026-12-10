@@ -10,6 +10,81 @@ Example:
   10000000.00  -> 1,00,00,000.00 (One Crore)
 """
 
+from decimal import Decimal, ROUND_HALF_UP
+
+_TWO_PLACES = Decimal("0.01")
+
+
+def _q2(val) -> Decimal:
+    return Decimal(str(val or 0.0)).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+
+
+def calculate_gst_inclusive_line(inclusive_rate, qty, gst_rate=0.0, gst_type="CGST+SGST", gst_enabled=True, discount=0.0):
+    """Extract taxable value and GST components from a GST-inclusive unit rate."""
+    r_dec = Decimal(str(inclusive_rate or 0.0))
+    q_dec = Decimal(str(qty or 0.0))
+    d_dec = Decimal(str(discount or 0.0))
+    g_dec = Decimal(str(gst_rate or 0.0)) if gst_enabled else Decimal("0")
+
+    gross = _q2(max(Decimal("0.00"), (r_dec * q_dec) - d_dec))
+
+    if gst_enabled and g_dec > 0:
+        divisor = Decimal("1") + (g_dec / Decimal("100"))
+        taxable = (gross / divisor).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+        tax = (gross - taxable).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+        rate_excl = (r_dec / divisor).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+        if gst_type == "IGST":
+            igst = tax
+            cgst = Decimal("0.00")
+            sgst = Decimal("0.00")
+        else:
+            cgst = (tax / Decimal("2")).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+            sgst = (tax - cgst).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+            igst = Decimal("0.00")
+    else:
+        taxable = gross
+        tax = Decimal("0.00")
+        cgst = Decimal("0.00")
+        sgst = Decimal("0.00")
+        igst = Decimal("0.00")
+        rate_excl = _q2(r_dec)
+
+    return {
+        "gross_amount": float(gross),
+        "taxable_value": float(taxable),
+        "tax_amount": float(tax),
+        "cgst_amount": float(cgst),
+        "sgst_amount": float(sgst),
+        "igst_amount": float(igst),
+        "rate_excl": float(rate_excl),
+        "total": float(gross),
+    }
+
+
+def round_invoice_total(raw_total, apply_round_off=True):
+    """Return (round_off, final_total) with half-up rupee rounding."""
+    raw = _q2(max(Decimal("0.00"), Decimal(str(raw_total or 0.0))))
+    if apply_round_off and raw > 0:
+        rounded = raw.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        round_off = _q2(rounded - raw)
+        final = _q2(max(Decimal("0.00"), raw + round_off))
+        return float(round_off), float(final)
+    return 0.0, float(raw)
+
+
+def effective_inclusive_sales_rate(item) -> float:
+    """Return inclusive unit rate for a saved SalesItem (supports legacy exclusive rows too)."""
+    disc = float(getattr(item, 'discount', 0.0) or 0.0)
+    qty = float(getattr(item, 'qty', 0.0) or 0.0)
+    rate = float(getattr(item, 'rate', 0.0) or 0.0)
+    tax_val = float(getattr(item, 'taxable_value', 0.0) or 0.0)
+    tax_amt = float(getattr(item, 'tax_amount', 0.0) or 0.0)
+    base_amt = (qty * rate) - disc
+    if qty > 0 and tax_amt > 0.01 and abs(base_amt - tax_val) <= 0.02 and abs(base_amt - (tax_val + tax_amt)) > 0.02:
+        return float(_q2(Decimal(str(tax_val + tax_amt + disc)) / Decimal(str(qty))))
+    return rate
+
+
 def format_inr(val, decimals=2, symbol=False):
     """
     Formats a number or numeric string into Indian numbering format (Lakhs and Crores).

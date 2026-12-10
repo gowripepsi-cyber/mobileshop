@@ -376,16 +376,20 @@ def _build_sales_invoice_copy(invoice_data, copy_label):
             hsn_key = (item.get('hsn_code') or '-').strip() or '-'
             g_rate = float(item.get('gst_rate', 0.0) or 0.0)
             t_val = float(item.get('taxable_value') if item.get('taxable_value') is not None else 0.0)
-            t_amt = round(t_val * (g_rate / 100.0), 2)
+            t_amt = float(item['tax_amount']) if item.get('tax_amount') is not None else round(t_val * (g_rate / 100.0), 2)
             grp = hsn_groups.setdefault((hsn_key, g_rate), {"taxable": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total": 0.0})
             grp["taxable"] += t_val
             grp["total"] += t_amt
             if gst_type == "IGST":
-                grp["igst"] += t_amt
+                grp["igst"] += float(item['igst_amount']) if item.get('igst_amount') is not None else t_amt
             else:
-                half = round(t_amt / 2.0, 2)
-                grp["cgst"] += half
-                grp["sgst"] += round(t_amt - half, 2)
+                if item.get('cgst_amount') is not None and item.get('sgst_amount') is not None:
+                    grp["cgst"] += float(item['cgst_amount'])
+                    grp["sgst"] += float(item['sgst_amount'])
+                else:
+                    half = round(t_amt / 2.0, 2)
+                    grp["cgst"] += half
+                    grp["sgst"] += round(t_amt - half, 2)
 
         if gst_type == "IGST":
             hsn_cols = [155, 110, 56, 106, 120]
@@ -2153,11 +2157,15 @@ def generate_sales_return_pdf(return_data, file_path):
         story.append(Spacer(1, 12))
 
     # 4. Summary / Totals block
-    summary_data = [
+    summary_data = []
+    if float(return_data.get('total_gst', 0.0) or 0.0) > 0:
+        summary_data.append([Paragraph("", style_sub), Paragraph("Taxable Value:", style_bold), Paragraph(f"Rs. {format_inr(return_data.get('taxable_amount', 0.0))}", style_bold)])
+        summary_data.append([Paragraph("", style_sub), Paragraph("GST Included:", style_bold), Paragraph(f"Rs. {format_inr(return_data.get('total_gst', 0.0))}", style_bold)])
+    summary_data.extend([
         [Paragraph("", style_sub), Paragraph("Total Return Value:", style_bold), Paragraph(f"Rs. {format_inr(return_data['total_amount'])}", style_bold)],
         [Paragraph("", style_sub), Paragraph("Refund Paid (Cash/Bank):", style_bold), Paragraph(f"Rs. {format_inr(return_data['refund_amount'])}", style_bold)],
         [Paragraph("", style_sub), Paragraph("Balance Adjusted:", style_bold), Paragraph(f"Rs. {format_inr(return_data['balance_deducted'])}", style_bold)]
-    ]
+    ])
     
     summary_table = Table(summary_data, colWidths=[300, 140, 100])
     summary_table.setStyle(TableStyle([

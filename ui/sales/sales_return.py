@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
                              QTableWidgetItem, QHeaderView, QMessageBox, QFrame, QFormLayout, 
                              QDialog, QDialogButtonBox)
 from PySide6.QtCore import Qt, QDate, QTimer
-from utils.formatters import format_inr
+from utils.formatters import format_inr, calculate_gst_inclusive_line
 from database import Session, Setting, generate_next_sales_return_number, adjust_godown_stock, get_default_godown
 from models import Customer, Product, BankAccount, SalesMaster, SalesItem, CashTransaction, BankTransaction, Category, SalesReturnMaster, SalesReturnItem
 from utils.ui_helpers import enable_quick_add_auto_select, AutoClearSearchableComboBox, setup_wide_completer
@@ -315,10 +315,12 @@ class SalesReturnEntryWidget(QWidget):
         summary_bar.setSpacing(16)
 
         self.total_lbl = QLabel("Total Return Value: ₹0.00")
-        self.total_lbl.setStyleSheet("font-size: 14.5px; font-weight: bold; color: #4338ca;")
+        self.total_lbl.setStyleSheet("font-size: 13.5px; font-weight: bold; color: #4338ca;")
+        self.total_lbl.setWordWrap(True)
 
         self.adj_lbl = QLabel("Outstanding Adj: ₹0.00")
-        self.adj_lbl.setStyleSheet("font-size: 14.5px; font-weight: bold; color: #dc2626;")
+        self.adj_lbl.setStyleSheet("font-size: 13.5px; font-weight: bold; color: #dc2626;")
+        self.adj_lbl.setWordWrap(True)
 
         summary_bar.addWidget(self.total_lbl)
         summary_bar.addWidget(self.adj_lbl)
@@ -420,20 +422,31 @@ class SalesReturnEntryWidget(QWidget):
                     p_code = "-"
                     p_name = f"Product #{item.product_id}"
 
-                # Calculate effective charged rate per item (accounting for discounts and tax)
+                # Calculate effective GST-inclusive rate per item (works for both new inclusive & legacy exclusive rows)
                 item_discount = getattr(item, 'discount', 0.0) or 0.0
                 item_tax = getattr(item, 'tax_amount', 0.0) or 0.0
-                charged_subtotal = (item.qty * item.rate) - item_discount + item_tax
+                item_taxable = getattr(item, 'taxable_value', 0.0) or 0.0
+                if item_taxable > 0 or item_tax > 0:
+                    charged_subtotal = item_taxable + item_tax
+                else:
+                    charged_subtotal = max(0.0, (item.qty * item.rate) - item_discount)
                 effective_rate = round(charged_subtotal / item.qty, 2) if item.qty > 0 else item.rate
+                sale_gst_active = bool(getattr(sale, 'gst_enabled', False))
+                g_rate = float(getattr(item, 'gst_rate', 0.0) or 0.0) if sale_gst_active else 0.0
+                g_type = getattr(sale, 'gst_type', 'CGST+SGST') or 'CGST+SGST'
 
                 self.return_items.append({
                     "product_id": p_id,
                     "product_code": p_code,
+                    "serial_no": getattr(item, 'serial_no', '') or (p_code if p_code != "-" else ""),
+                    "hsn_code": getattr(item, 'hsn_code', '') or (item.product.hsn_code if item.product else '') or "",
                     "name": p_name,
                     "qty": item.qty,
                     "max_qty": item.qty,
                     "rate": effective_rate,
                     "unit": getattr(item, 'unit', 'Pcs') or 'Pcs',
+                    "gst_rate": g_rate,
+                    "gst_type": g_type,
                     "from_invoice": True
                 })
 
@@ -720,17 +733,33 @@ class SalesReturnEntryWidget(QWidget):
         self.update_summary()
 
     def update_summary(self):
-        total = sum(item["qty"] * item["rate"] for item in self.return_items)
+        total = 0.0
+        total_taxable = 0.0
+        total_gst = 0.0
+        for item in self.return_items:
+            g_rate = float(item.get("gst_rate", 0.0) or 0.0)
+            g_type = item.get("gst_type", "CGST+SGST") or "CGST+SGST"
+            calc = calculate_gst_inclusive_line(item["rate"], item["qty"], g_rate, g_type, gst_enabled=(g_rate > 0))
+            total += calc["total"]
+            total_taxable += calc["taxable_value"]
+            total_gst += calc["tax_amount"]
+        total = round(total, 2)
+        total_taxable = round(total_taxable, 2)
+        total_gst = round(total_gst, 2)
+
         refund = self.refund_input.value()
         
         if refund > total:
             refund = total
             self.refund_input.setValue(refund)
             
-        adj = total - refund
+        adj = max(0.0, round(total - refund, 2))
         self.bal_deducted_input.setValue(adj)
 
-        self.total_lbl.setText(f"Total Return Value: ₹{format_inr(total)}")
+        if total_gst > 0:
+            self.total_lbl.setText(f"Total Return Value: ₹{format_inr(total)} (Taxable: ₹{format_inr(total_taxable)} | GST: ₹{format_inr(total_gst)})")
+        else:
+            self.total_lbl.setText(f"Total Return Value: ₹{format_inr(total)}")
         self.adj_lbl.setText(f"Outstanding Adj: ₹{format_inr(adj)}")
         if hasattr(self, 'adj_badge'):
             self.adj_badge.setText(f"Outstanding Adj: ₹{format_inr(adj)}")
@@ -824,11 +853,21 @@ class SalesReturnEntryWidget(QWidget):
 
             # Save Items, update stock
             pdf_items = []
+            ret_taxable_sum = 0.0
+            ret_gst_sum = 0.0
             for item in self.return_items:
                 prod = session.query(Product).get(item["product_id"])
                 item_base_qty = item.get("base_qty")
                 if item_base_qty is None:
                     item_base_qty = calculate_base_qty(prod, item["qty"], item.get("unit"), session)
+
+                g_rate = float(item.get("gst_rate", 0.0) or 0.0)
+                g_type = item.get("gst_type", "CGST+SGST") or "CGST+SGST"
+                calc = calculate_gst_inclusive_line(item["rate"], item["qty"], g_rate, g_type, gst_enabled=(g_rate > 0))
+                ret_taxable_sum += calc["taxable_value"]
+                ret_gst_sum += calc["tax_amount"]
+                hsn_val = item.get("hsn_code") or (getattr(prod, 'hsn_code', None) if prod else None) or None
+                sn_val = item.get("serial_no") or None
 
                 ret_item = SalesReturnItem(
                     sales_return_id=sales_return.id,
@@ -836,7 +875,15 @@ class SalesReturnEntryWidget(QWidget):
                     qty=item["qty"],
                     base_qty=item_base_qty,
                     rate=item["rate"],
-                    unit=item.get("unit", "Pcs")
+                    unit=item.get("unit", "Pcs"),
+                    hsn_code=hsn_val,
+                    serial_no=sn_val,
+                    gst_rate=g_rate,
+                    cgst_amount=calc["cgst_amount"],
+                    sgst_amount=calc["sgst_amount"],
+                    igst_amount=calc["igst_amount"],
+                    tax_amount=calc["tax_amount"],
+                    taxable_value=calc["taxable_value"],
                 )
                 session.add(ret_item)
 
@@ -845,7 +892,7 @@ class SalesReturnEntryWidget(QWidget):
                     if ret_godown_id:
                         adjust_godown_stock(session, ret_godown_id, prod.id, +item_base_qty)
                     bm = getattr(prod, 'brand_model', None) or getattr(prod, 'brand', '') or ''
-                    p_name = f"{prod.name} ({bm})" if bm else prod.name
+                    p_name = f"{prod.name} ({bm})" if bm and bm.lower() not in prod.name.lower() else prod.name
                 else:
                     p_name = f"Unknown Product (ID: {item['product_id']})"
 
@@ -853,7 +900,7 @@ class SalesReturnEntryWidget(QWidget):
                     "name": p_name,
                     "qty": f"{item['qty']:g} {item.get('unit', 'Pcs')}",
                     "rate": item["rate"],
-                    "total": item["qty"] * item["rate"]
+                    "total": calc["total"]
                 })
 
             # Update customer balance (reduces debt)
@@ -914,6 +961,8 @@ class SalesReturnEntryWidget(QWidget):
                 "customer_mobile": customer.mobile,
                 "customer_address": customer.address,
                 "items": pdf_items,
+                "taxable_amount": round(ret_taxable_sum, 2),
+                "total_gst": round(ret_gst_sum, 2),
                 "total_amount": total,
                 "refund_amount": refund,
                 "balance_deducted": adj
@@ -1135,6 +1184,7 @@ class SalesReturnHistoryWidget(QWidget):
             items = session.query(SalesReturnItem).filter_by(sales_return_id=return_id).all()
             items_table.setRowCount(len(items))
             for i, item in enumerate(items):
+                p_code = getattr(item, 'serial_no', None) or (item.product.product_code if item.product else "-")
                 if item.product:
                     bm = getattr(item.product, 'brand_model', None) or getattr(item.product, 'brand', '') or ''
                     disp_name = f"{item.product.name} ({bm})" if bm else item.product.name
@@ -1182,6 +1232,8 @@ class SalesReturnHistoryWidget(QWidget):
             s_gst = session.query(Setting).filter_by(key='shop_gst').first().value
 
             pdf_items = []
+            ret_taxable_sum = 0.0
+            ret_gst_sum = 0.0
             for item in ret.items:
                 if item.product:
                     bm = getattr(item.product, 'brand_model', None) or getattr(item.product, 'brand', '') or ''
@@ -1189,6 +1241,8 @@ class SalesReturnHistoryWidget(QWidget):
                 else:
                     p_name = f"Unknown Product (ID: {item.product_id})"
 
+                ret_taxable_sum += float(getattr(item, 'taxable_value', 0.0) or 0.0)
+                ret_gst_sum += float(getattr(item, 'tax_amount', 0.0) or 0.0)
                 pdf_items.append({
                     "name": p_name,
                     "qty": item.qty,
@@ -1208,6 +1262,8 @@ class SalesReturnHistoryWidget(QWidget):
                 "customer_mobile": ret.customer.mobile,
                 "customer_address": ret.customer.address,
                 "items": pdf_items,
+                "taxable_amount": round(ret_taxable_sum, 2),
+                "total_gst": round(ret_gst_sum, 2),
                 "total_amount": ret.total_amount,
                 "refund_amount": ret.refund_amount,
                 "balance_deducted": ret.balance_deducted

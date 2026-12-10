@@ -307,7 +307,6 @@ class PurchaseView(QWidget):
         item_row.addWidget(f_psell)
 
         # 8. GST % (Container)
-        self.gst_rate_label = QLabel("GST %:")
         self.gst_rate_combo = QComboBox()
         self.gst_rate_combo.addItems(["0%", "5%", "12%", "18%", "28%"])
         self.gst_rate_combo.setCurrentText("18%")
@@ -997,7 +996,6 @@ class PurchaseView(QWidget):
         
         gst_active = globally_enabled and self.gst_enabled_checkbox.isChecked()
         
-        self.gst_rate_label.setVisible(gst_active)
         self.gst_rate_combo.setVisible(gst_active)
         if hasattr(self, 'gst_item_container'):
             self.gst_item_container.setVisible(gst_active)

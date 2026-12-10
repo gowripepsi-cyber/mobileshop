@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTable
                              QDialogButtonBox)
 from PySide6.QtCore import Qt, QDate
 from PySide6.QtGui import QColor
-from utils.formatters import format_inr
+from utils.formatters import format_inr, calculate_gst_inclusive_line
 from database import Session
 from sqlalchemy.orm import joinedload
 from models import Product, Customer, Supplier, BankAccount, SalesMaster, SalesItem, PurchaseMaster, PurchaseItem, ServiceJob, ServicePart, CashTransaction, BankTransaction, Payment, SalesReturnMaster, SalesReturnItem, PurchaseReturnMaster, PurchaseReturnItem, Godown, GodownStock
@@ -1958,13 +1958,22 @@ class ReportsView(QWidget):
                         r_raw = float(getattr(item, 'gst_rate', 0.0) or 0.0)
                         # Match to closest standard slab
                         r_match = min(slabs, key=lambda x: abs(x - r_raw))
-                        i_taxable = getattr(item, 'taxable_value', 0.0) or ((item.qty * item.rate) - getattr(item, 'discount', 0.0))
-                        if i_taxable < 0:
-                            i_taxable = 0.0
-                        i_tax = getattr(item, 'tax_amount', 0.0) or (i_taxable * (r_match / 100.0))
-                        i_cgst = getattr(item, 'cgst_amount', 0.0) or (i_tax / 2.0 if gst_type == 'CGST+SGST' else 0.0)
-                        i_sgst = getattr(item, 'sgst_amount', 0.0) or (i_tax / 2.0 if gst_type == 'CGST+SGST' else 0.0)
-                        i_igst = getattr(item, 'igst_amount', 0.0) or (i_tax if gst_type != 'CGST+SGST' else 0.0)
+                        stored_taxable = getattr(item, 'taxable_value', None)
+                        if stored_taxable is not None and stored_taxable > 0:
+                            i_taxable = float(stored_taxable)
+                            i_tax = float(getattr(item, 'tax_amount', 0.0) or 0.0)
+                            i_cgst = float(getattr(item, 'cgst_amount', 0.0) or 0.0)
+                            i_sgst = float(getattr(item, 'sgst_amount', 0.0) or 0.0)
+                            i_igst = float(getattr(item, 'igst_amount', 0.0) or 0.0)
+                        else:
+                            calc = calculate_gst_inclusive_line(
+                                item.rate, item.qty, r_raw, gst_type, gst_enabled=True, discount=getattr(item, 'discount', 0.0) or 0.0
+                            )
+                            i_taxable = calc["taxable_value"]
+                            i_tax = calc["tax_amount"]
+                            i_cgst = calc["cgst_amount"]
+                            i_sgst = calc["sgst_amount"]
+                            i_igst = calc["igst_amount"]
 
                         sales_slab_data[r_match]["taxable"] += i_taxable
                         sales_slab_data[r_match]["cgst"] += i_cgst
@@ -2207,13 +2216,22 @@ class ReportsView(QWidget):
                 for item in s.items:
                     r_raw = float(getattr(item, 'gst_rate', 0.0) or 0.0)
                     r_match = min(slabs, key=lambda x: abs(x - r_raw))
-                    i_taxable = getattr(item, 'taxable_value', 0.0) or ((item.qty * item.rate) - getattr(item, 'discount', 0.0))
-                    if i_taxable < 0:
-                        i_taxable = 0.0
-                    i_tax = getattr(item, 'tax_amount', 0.0) or (i_taxable * (r_match / 100.0))
-                    i_cgst = getattr(item, 'cgst_amount', 0.0) or (i_tax / 2.0 if gst_type == 'CGST+SGST' else 0.0)
-                    i_sgst = getattr(item, 'sgst_amount', 0.0) or (i_tax / 2.0 if gst_type == 'CGST+SGST' else 0.0)
-                    i_igst = getattr(item, 'igst_amount', 0.0) or (i_tax if gst_type != 'CGST+SGST' else 0.0)
+                    stored_taxable = getattr(item, 'taxable_value', None)
+                    if stored_taxable is not None and stored_taxable > 0:
+                        i_taxable = float(stored_taxable)
+                        i_tax = float(getattr(item, 'tax_amount', 0.0) or 0.0)
+                        i_cgst = float(getattr(item, 'cgst_amount', 0.0) or 0.0)
+                        i_sgst = float(getattr(item, 'sgst_amount', 0.0) or 0.0)
+                        i_igst = float(getattr(item, 'igst_amount', 0.0) or 0.0)
+                    else:
+                        calc = calculate_gst_inclusive_line(
+                            item.rate, item.qty, r_raw, gst_type, gst_enabled=True, discount=getattr(item, 'discount', 0.0) or 0.0
+                        )
+                        i_taxable = calc["taxable_value"]
+                        i_tax = calc["tax_amount"]
+                        i_cgst = calc["cgst_amount"]
+                        i_sgst = calc["sgst_amount"]
+                        i_igst = calc["igst_amount"]
 
                     sales_slab[r_match]["taxable"] += i_taxable
                     sales_slab[r_match]["cgst"] += i_cgst
