@@ -462,6 +462,36 @@ class SettingsView(QWidget):
         self.shop_contact_input = QLineEdit()
         self.shop_address_input = QLineEdit()
         self.shop_gst_input = QLineEdit()
+        self.shop_email_input = QLineEdit()
+        self.shop_email_input.setPlaceholderText("e.g. sales@yourshop.com")
+
+        state_row = QHBoxLayout()
+        state_row.setContentsMargins(0, 0, 0, 0)
+        state_row.setSpacing(8)
+        self.shop_state_input = QLineEdit()
+        self.shop_state_input.setPlaceholderText("State Name (e.g. Tamil Nadu)")
+        self.shop_state_code_input = QLineEdit()
+        self.shop_state_code_input.setPlaceholderText("Code (e.g. 33)")
+        self.shop_state_code_input.setFixedWidth(110)
+        state_row.addWidget(self.shop_state_input, 1)
+        state_row.addWidget(self.shop_state_code_input)
+
+        self.shop_bank_holder_input = QLineEdit()
+        self.shop_bank_holder_input.setPlaceholderText("A/c Holder's Name")
+        self.shop_bank_name_input = QLineEdit()
+        self.shop_bank_name_input.setPlaceholderText("Bank Name (e.g. HDFC BANK)")
+        self.shop_bank_account_input = QLineEdit()
+        self.shop_bank_account_input.setPlaceholderText("Account Number")
+        self.shop_bank_ifsc_input = QLineEdit()
+        self.shop_bank_ifsc_input.setPlaceholderText("Branch & IFS Code (e.g. P.H ROAD & HDFC0001073)")
+        self.shop_jurisdiction_input = QLineEdit()
+        self.shop_jurisdiction_input.setPlaceholderText("Jurisdiction City (e.g. CHENNAI)")
+        self.shop_tagline_input = QLineEdit()
+        self.shop_tagline_input.setPlaceholderText("Optional top header line on Tax Invoice")
+        self.invoice_warranty_input = QLineEdit()
+        self.invoice_warranty_input.setPlaceholderText("e.g. WARRANTY HAS TO BE CLAIMED FROM MANUFACTURER ONLY")
+        self.shop_declaration_input = QLineEdit()
+        self.shop_declaration_input.setPlaceholderText("Invoice declaration text")
         self.enable_gst_checkbox = QCheckBox("Enable GST Taxation System")
 
         self.default_low_stock_spin = QSpinBox()
@@ -475,6 +505,16 @@ class SettingsView(QWidget):
         form_layout.addRow("Contact Number *:", self.shop_contact_input)
         form_layout.addRow("Billing Address:", self.shop_address_input)
         form_layout.addRow("Shop GSTIN:", self.shop_gst_input)
+        form_layout.addRow("E-Mail:", self.shop_email_input)
+        form_layout.addRow("State Name & Code:", state_row)
+        form_layout.addRow("Bank A/c Holder:", self.shop_bank_holder_input)
+        form_layout.addRow("Bank Name:", self.shop_bank_name_input)
+        form_layout.addRow("Bank A/c No.:", self.shop_bank_account_input)
+        form_layout.addRow("Branch & IFSC:", self.shop_bank_ifsc_input)
+        form_layout.addRow("Jurisdiction:", self.shop_jurisdiction_input)
+        form_layout.addRow("Invoice Tagline:", self.shop_tagline_input)
+        form_layout.addRow("Warranty Note:", self.invoice_warranty_input)
+        form_layout.addRow("Declaration:", self.shop_declaration_input)
         form_layout.addRow("Default Low Stock Alert Limit:", self.default_low_stock_spin)
         form_layout.addRow("", self.enable_gst_checkbox)
 
@@ -653,6 +693,7 @@ class SettingsView(QWidget):
                 self.update_logo_preview(None)
 
             s_theme = session.query(Setting).filter_by(key='theme_color').first()
+            enable_gst_setting = session.query(Setting).filter_by(key='enable_gst').first()
             if s_theme and s_theme.value:
                 self.set_theme_color(s_theme.value)
             else:
@@ -662,6 +703,22 @@ class SettingsView(QWidget):
             if s_contact: self.shop_contact_input.setText(s_contact.value)
             if s_address: self.shop_address_input.setText(s_address.value)
             if s_gst: self.shop_gst_input.setText(s_gst.value)
+            extra_fields = [
+                ('shop_email', self.shop_email_input),
+                ('shop_state', self.shop_state_input),
+                ('shop_state_code', self.shop_state_code_input),
+                ('shop_bank_holder', self.shop_bank_holder_input),
+                ('shop_bank_name', self.shop_bank_name_input),
+                ('shop_bank_account', self.shop_bank_account_input),
+                ('shop_bank_ifsc', self.shop_bank_ifsc_input),
+                ('shop_jurisdiction', self.shop_jurisdiction_input),
+                ('shop_tagline', self.shop_tagline_input),
+                ('invoice_warranty_note', self.invoice_warranty_input),
+                ('shop_declaration', self.shop_declaration_input),
+            ]
+            for key, widget in extra_fields:
+                row = session.query(Setting).filter_by(key=key).first()
+                widget.setText(row.value if row and row.value else "")
             if enable_gst_setting:
                 self.enable_gst_checkbox.setChecked(enable_gst_setting.value == 'true')
 
@@ -689,16 +746,46 @@ class SettingsView(QWidget):
 
         session = Session()
         try:
-            s_name = session.query(Setting).filter_by(key='shop_name').first()
-            s_contact = session.query(Setting).filter_by(key='shop_contact').first()
-            s_address = session.query(Setting).filter_by(key='shop_address').first()
-            s_gst = session.query(Setting).filter_by(key='shop_gst').first()
-            enable_gst_setting = session.query(Setting).filter_by(key='enable_gst').first()
+            def set_setting(k, val):
+                obj = session.query(Setting).filter_by(key=k).first()
+                if not obj:
+                    obj = Setting(key=k, value=val)
+                    session.add(obj)
+                else:
+                    obj.value = val
 
-            s_name.value = name
-            s_contact.value = contact
-            s_address.value = address
-            s_gst.value = gst
+            set_setting('shop_name', name)
+            set_setting('shop_contact', contact)
+            set_setting('shop_address', address)
+            set_setting('shop_gst', gst)
+
+            # Auto-fill state & code from GSTIN prefix if left blank
+            state_name = self.shop_state_input.text().strip()
+            state_code = self.shop_state_code_input.text().strip()
+            if gst and (not state_name or not state_code):
+                from utils.formatters import get_state_from_gstin
+                auto_state, auto_code = get_state_from_gstin(gst)
+                if not state_name and auto_state:
+                    state_name = auto_state
+                    self.shop_state_input.setText(state_name)
+                if not state_code and auto_code:
+                    state_code = auto_code
+                    self.shop_state_code_input.setText(state_code)
+
+            for k, val in [
+                ('shop_email', self.shop_email_input.text().strip()),
+                ('shop_state', state_name),
+                ('shop_state_code', state_code),
+                ('shop_bank_holder', self.shop_bank_holder_input.text().strip()),
+                ('shop_bank_name', self.shop_bank_name_input.text().strip()),
+                ('shop_bank_account', self.shop_bank_account_input.text().strip()),
+                ('shop_bank_ifsc', self.shop_bank_ifsc_input.text().strip()),
+                ('shop_jurisdiction', self.shop_jurisdiction_input.text().strip()),
+                ('shop_tagline', self.shop_tagline_input.text().strip()),
+                ('invoice_warranty_note', self.invoice_warranty_input.text().strip()),
+                ('shop_declaration', self.shop_declaration_input.text().strip()),
+            ]:
+                set_setting(k, val)
 
             # Save Shop Logo
             s_logo = session.query(Setting).filter_by(key='shop_logo').first()
@@ -721,6 +808,7 @@ class SettingsView(QWidget):
             
             # Save theme color
             s_theme = session.query(Setting).filter_by(key='theme_color').first()
+            enable_gst_setting = session.query(Setting).filter_by(key='enable_gst').first()
             theme_val = getattr(self, 'selected_theme_color', '#8fd53b') or '#8fd53b'
             if not s_theme:
                 s_theme = Setting(key='theme_color', value=theme_val)

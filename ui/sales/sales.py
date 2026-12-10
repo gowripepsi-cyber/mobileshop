@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
                              QFileDialog, QTabWidget, QDialog, QDialogButtonBox, QCompleter, QCheckBox)
 from PySide6.QtCore import Qt, QDate, Signal, QEvent, QTimer, QSortFilterProxyModel
 from PySide6.QtGui import QStandardItemModel, QStandardItem
-from utils.formatters import format_inr
+from utils.formatters import format_inr, get_state_from_gstin
 from database import Session, Setting, get_godown_stock, adjust_godown_stock, get_default_godown, get_shop_stock, get_location_stock
 from models import Customer, Product, BankAccount, SalesMaster, SalesItem, CashTransaction, BankTransaction, Category, Godown
 from utils.pdf_generator import generate_sales_pdf
@@ -89,6 +89,13 @@ class SalesView(QWidget):
         title_lbl.setStyleSheet("font-size: 14.5px; font-weight: bold; color: #0f172a;")
         top_title_row.addWidget(title_lbl)
         top_title_row.addStretch()
+        self.dispatch_toggle_btn = QPushButton("▸ Dispatch / Order Details")
+        self.dispatch_toggle_btn.setProperty("class", "btn-secondary")
+        self.dispatch_toggle_btn.setCheckable(True)
+        self.dispatch_toggle_btn.setStyleSheet("min-height: 26px; max-height: 26px; font-size: 11px; padding: 0px 10px;")
+        self.dispatch_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.dispatch_toggle_btn.toggled.connect(self.toggle_dispatch_panel)
+        top_title_row.addWidget(self.dispatch_toggle_btn)
         top_layout.addLayout(top_title_row)
 
         # Top Grid: Single Row: 5 Columns
@@ -119,6 +126,7 @@ class SalesView(QWidget):
         # 3. Customer (combo + add button)
         self.customer_combo = AutoClearSearchableComboBox()
         self.customer_combo.currentTextChanged.connect(self.check_customer_match)
+        self.customer_combo.currentIndexChanged.connect(self.on_customer_changed)
 
         self.add_customer_btn = QPushButton("+")
         self.add_customer_btn.setToolTip("Add new customer")
@@ -163,6 +171,10 @@ class SalesView(QWidget):
         self.gst_enabled_checkbox = QCheckBox("Tax Invoice (GST)")
         self.gst_enabled_checkbox.setStyleSheet("font-size: 12px; font-weight: 500;")
         self.gst_enabled_checkbox.stateChanged.connect(self.on_gst_checkbox_changed)
+        self.gst_type_combo = QComboBox()
+        self.gst_type_combo.addItems(["CGST+SGST", "IGST"])
+        self.gst_type_combo.setStyleSheet("min-height: 24px; max-height: 26px; font-size: 11px; padding: 1px 6px;")
+        self.gst_type_combo.currentTextChanged.connect(self.update_summary)
         self.gst_enabled_label = QLabel("Tax Invoicing")
         self.gst_enabled_label.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #475569;")
 
@@ -174,7 +186,9 @@ class SalesView(QWidget):
         gst_cb_wrap = QWidget()
         gst_cb_wrap_l = QHBoxLayout(gst_cb_wrap)
         gst_cb_wrap_l.setContentsMargins(0, 0, 0, 0)
+        gst_cb_wrap_l.setSpacing(6)
         gst_cb_wrap_l.addWidget(self.gst_enabled_checkbox)
+        gst_cb_wrap_l.addWidget(self.gst_type_combo)
         gst_top_vl.addWidget(gst_cb_wrap)
 
         # Row 0: Invoice Number, Date, Customer, Dispatch Godown, Tax Invoice
@@ -185,6 +199,75 @@ class SalesView(QWidget):
         top_grid.addWidget(self.gst_top_container, 0, 4)
 
         top_layout.addLayout(top_grid)
+
+        # Collapsible Tally-style Dispatch & Order Details Panel
+        self.dispatch_panel = QWidget()
+        disp_grid = QGridLayout(self.dispatch_panel)
+        disp_grid.setContentsMargins(0, 4, 0, 0)
+        disp_grid.setHorizontalSpacing(10)
+        disp_grid.setVerticalSpacing(6)
+        compact_style = "min-height: 24px; padding: 2px 6px; font-size: 11.5px;"
+
+        self.delivery_note_input = QLineEdit()
+        self.delivery_note_input.setPlaceholderText("Delivery Note")
+        self.delivery_note_input.setStyleSheet(compact_style)
+        self.payment_terms_input = QLineEdit()
+        self.payment_terms_input.setPlaceholderText("e.g. Cash / Credit 15 Days")
+        self.payment_terms_input.setStyleSheet(compact_style)
+        self.reference_no_input = QLineEdit()
+        self.reference_no_input.setPlaceholderText("Reference No. & Date")
+        self.reference_no_input.setStyleSheet(compact_style)
+        self.other_references_input = QLineEdit()
+        self.other_references_input.setPlaceholderText("Other References")
+        self.other_references_input.setStyleSheet(compact_style)
+        self.buyer_order_no_input = QLineEdit()
+        self.buyer_order_no_input.setPlaceholderText("Buyer's Order No.")
+        self.buyer_order_no_input.setStyleSheet(compact_style)
+        self.buyer_order_date_input = QLineEdit()
+        self.buyer_order_date_input.setPlaceholderText("Order Date")
+        self.buyer_order_date_input.setStyleSheet(compact_style)
+
+        self.dispatch_doc_no_input = QLineEdit()
+        self.dispatch_doc_no_input.setPlaceholderText("Dispatch Doc No.")
+        self.dispatch_doc_no_input.setStyleSheet(compact_style)
+        self.delivery_note_date_input = QLineEdit()
+        self.delivery_note_date_input.setPlaceholderText("Delivery Note Date")
+        self.delivery_note_date_input.setStyleSheet(compact_style)
+        self.dispatched_through_input = QLineEdit()
+        self.dispatched_through_input.setPlaceholderText("e.g. Courier / Transport")
+        self.dispatched_through_input.setStyleSheet(compact_style)
+        self.destination_input = QLineEdit()
+        self.destination_input.setPlaceholderText("Destination")
+        self.destination_input.setStyleSheet(compact_style)
+        self.place_of_supply_input = QLineEdit()
+        self.place_of_supply_input.setPlaceholderText("e.g. Tamil Nadu")
+        self.place_of_supply_input.setStyleSheet(compact_style)
+        self.terms_of_delivery_input = QLineEdit()
+        self.terms_of_delivery_input.setPlaceholderText("Terms of Delivery")
+        self.terms_of_delivery_input.setStyleSheet(compact_style)
+
+        disp_fields_row0 = [
+            ("Delivery Note", self.delivery_note_input),
+            ("Mode/Terms of Payment", self.payment_terms_input),
+            ("Reference No. & Date", self.reference_no_input),
+            ("Other References", self.other_references_input),
+            ("Buyer's Order No.", self.buyer_order_no_input),
+            ("Order Dated", self.buyer_order_date_input),
+        ]
+        disp_fields_row1 = [
+            ("Dispatch Doc No.", self.dispatch_doc_no_input),
+            ("Delivery Note Date", self.delivery_note_date_input),
+            ("Dispatched through", self.dispatched_through_input),
+            ("Destination", self.destination_input),
+            ("Place of Supply", self.place_of_supply_input),
+            ("Terms of Delivery", self.terms_of_delivery_input),
+        ]
+        for col_idx, (lbl, w) in enumerate(disp_fields_row0):
+            disp_grid.addWidget(make_field(lbl, w), 0, col_idx)
+        for col_idx, (lbl, w) in enumerate(disp_fields_row1):
+            disp_grid.addWidget(make_field(lbl, w), 1, col_idx)
+        self.dispatch_panel.setVisible(False)
+        top_layout.addWidget(self.dispatch_panel)
         main_layout.addWidget(top_panel)
 
         # =========================================================================
@@ -390,6 +473,12 @@ class SalesView(QWidget):
         f_paid = make_field("Paid Amount (₹)", self.paid_input, width=170)
         pay_row.addWidget(f_paid)
 
+        self.auto_round_off_check = QCheckBox("Auto Round Off")
+        self.auto_round_off_check.setChecked(True)
+        self.auto_round_off_check.setStyleSheet("font-size: 12px; font-weight: 600; color: #334155;")
+        self.auto_round_off_check.stateChanged.connect(self.update_summary)
+        pay_row.addWidget(self.auto_round_off_check, 0, Qt.AlignBottom)
+
         pay_row.addStretch()
         payment_layout.addLayout(pay_row)
 
@@ -526,6 +615,38 @@ class SalesView(QWidget):
             self.customer_combo.setCurrentIndex(0)
         if hasattr(self, 'add_customer_btn'):
             self.check_customer_match()
+
+    def toggle_dispatch_panel(self, checked):
+        self.dispatch_panel.setVisible(checked)
+        self.dispatch_toggle_btn.setText("▾ Dispatch / Order Details" if checked else "▸ Dispatch / Order Details")
+
+    def on_customer_changed(self):
+        cust_id = self.customer_combo.currentData()
+        if not cust_id:
+            return
+        session = Session()
+        try:
+            cust = session.query(Customer).get(cust_id)
+            if not cust:
+                return
+            c_state, c_code = get_state_from_gstin(cust.gst)
+            shop_gst_row = session.query(Setting).filter_by(key='shop_gst').first()
+            shop_state_row = session.query(Setting).filter_by(key='shop_state').first()
+            shop_code_row = session.query(Setting).filter_by(key='shop_state_code').first()
+            _, s_code = get_state_from_gstin(shop_gst_row.value if shop_gst_row else "")
+            s_code = (shop_code_row.value if shop_code_row and shop_code_row.value else s_code)
+            s_state = (shop_state_row.value if shop_state_row and shop_state_row.value else get_state_from_gstin(shop_gst_row.value if shop_gst_row else "")[0])
+
+            if hasattr(self, 'place_of_supply_input') and not self.place_of_supply_input.text().strip():
+                if c_state:
+                    self.place_of_supply_input.setText(c_state)
+                elif s_state:
+                    self.place_of_supply_input.setText(s_state)
+
+            if hasattr(self, 'gst_type_combo') and c_code and s_code:
+                self.gst_type_combo.setCurrentText("IGST" if c_code != s_code else "CGST+SGST")
+        finally:
+            session.close()
 
     def check_customer_match(self):
         text = self.customer_combo.currentText().strip()
@@ -873,6 +994,8 @@ class SalesView(QWidget):
         
         gst_active = globally_enabled and self.gst_enabled_checkbox.isChecked()
         
+        if hasattr(self, 'gst_type_combo'):
+            self.gst_type_combo.setVisible(gst_active)
         self.gst_rate_label.setVisible(gst_active)
         self.gst_rate_combo.setVisible(gst_active)
         if hasattr(self, 'gst_item_container'):
@@ -989,9 +1112,14 @@ class SalesView(QWidget):
         finally:
             session.close()
 
-        # Check if already added (match by product_id AND unit AND gst_rate)
+        entered_sn = self.product_code_input.text().strip()
+        serial_no = entered_sn if (entered_sn and entered_sn != "-") else ""
+        hsn_code = getattr(p_cache, 'hsn_code', '') or ""
+
+        # Check if already added (match by product_id AND unit AND gst_rate AND serial_no)
         for item in self.invoice_items:
-            if item["product_id"] == prod_id and item.get("unit") == unit and item.get("gst_rate", 0.0) == gst_rate:
+            if (item["product_id"] == prod_id and item.get("unit") == unit
+                    and item.get("gst_rate", 0.0) == gst_rate and item.get("serial_no", "") == serial_no):
                 combined_qty = item["qty"] + qty
                 combined_disc = item.get("discount", 0.0) + disc
                 if combined_disc > (combined_qty * rate):
@@ -1004,6 +1132,7 @@ class SalesView(QWidget):
                 item["base_qty"] = item.get("base_qty", 0.0) + requested_base_qty
                 item["rate"] = rate  
                 item["discount"] = combined_disc
+                item["hsn_code"] = hsn_code
                 item["taxable_value"] = max(0.0, (item["qty"] * rate) - combined_disc)
                 item["tax_amount"] = item["taxable_value"] * (gst_rate / 100.0)
                 self.update_table()
@@ -1013,6 +1142,8 @@ class SalesView(QWidget):
         self.invoice_items.append({
             "product_id": prod_id,
             "product_code": p_cache.product_code if p_cache.product_code else "-",
+            "serial_no": serial_no,
+            "hsn_code": hsn_code,
             "name": p_cache.name,
             "qty": qty,
             "base_qty": requested_base_qty,
@@ -1054,7 +1185,7 @@ class SalesView(QWidget):
         gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
         self.table.setRowCount(len(self.invoice_items))
         for i, item in enumerate(self.invoice_items):
-            self.table.setItem(i, 0, QTableWidgetItem(item.get("product_code", "-")))
+            self.table.setItem(i, 0, QTableWidgetItem(item.get("serial_no") or item.get("product_code", "-")))
             self.table.setItem(i, 1, QTableWidgetItem(item["name"]))
             self.table.setItem(i, 2, QTableWidgetItem(f"{item['qty']:g}"))
             self.table.setItem(i, 3, QTableWidgetItem(item.get("unit", "Pcs")))
@@ -1104,28 +1235,156 @@ class SalesView(QWidget):
 
         self.update_summary()
 
-    def update_summary(self):
+    def _compute_totals(self):
         gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
-        
+        gst_type = self.gst_type_combo.currentText() if hasattr(self, 'gst_type_combo') else "CGST+SGST"
+        taxable_amount = 0.0
+        total_cgst = 0.0
+        total_sgst = 0.0
+        total_igst = 0.0
+        total_gst = 0.0
+
+        for item in self.invoice_items:
+            taxable = max(0.0, (item["qty"] * item["rate"]) - item.get("discount", 0.0))
+            taxable_amount += taxable
+            if gst_active:
+                g_rate = item.get("gst_rate", 0.0)
+                tax_amt = round(taxable * (g_rate / 100.0), 2)
+                total_gst += tax_amt
+                if gst_type == "IGST":
+                    total_igst += tax_amt
+                else:
+                    half = round(tax_amt / 2.0, 2)
+                    total_cgst += half
+                    total_sgst += round(tax_amt - half, 2)
+
+        raw_total = taxable_amount + (total_gst if gst_active else 0.0)
+        round_off = 0.0
+        if hasattr(self, 'auto_round_off_check') and self.auto_round_off_check.isChecked() and raw_total > 0:
+            round_off = round(float(round(raw_total)) - raw_total, 2)
+        total = max(0.0, round(raw_total + round_off, 2))
+        return gst_active, gst_type, round(taxable_amount, 2), round(total_cgst, 2), round(total_sgst, 2), round(total_igst, 2), round(total_gst, 2), round_off, total
+
+    def update_summary(self):
+        gst_active, gst_type, taxable_sum, _, _, _, tax_sum, round_off, total = self._compute_totals()
+        ro_str = f" | Round Off: {round_off:+.2f}" if abs(round_off) > 0.001 else ""
         if gst_active:
-            taxable_sum = sum((item["qty"] * item["rate"]) - item.get("discount", 0.0) for item in self.invoice_items)
-            if taxable_sum < 0:
-                taxable_sum = 0.0
-            tax_sum = sum(item.get("tax_amount", 0.0) for item in self.invoice_items)
-            total = taxable_sum + tax_sum
-            
-            self.total_lbl.setText(f"Taxable: ₹{format_inr(taxable_sum)} | GST: ₹{format_inr(tax_sum)} | Total: ₹{format_inr(total)}")
+            self.total_lbl.setText(f"Taxable: ₹{format_inr(taxable_sum)} | {gst_type}: ₹{format_inr(tax_sum)}{ro_str} | Total: ₹{format_inr(total)}")
         else:
-            total = sum((item["qty"] * item["rate"]) - item.get("discount", 0.0) for item in self.invoice_items)
-            if total < 0:
-                total = 0.0
-            self.total_lbl.setText(f"Total Amount: ₹{format_inr(total)}")
+            self.total_lbl.setText(f"Total Amount: ₹{format_inr(total)}{ro_str}")
 
         paid = self.paid_input.value()
-        balance = total - paid
-        if balance < 0:
-            balance = 0.0
+        balance = max(0.0, total - paid)
         self.balance_lbl.setText(f"Balance Receivable: ₹{format_inr(balance)}")
+
+    def _dispatch_field_map(self):
+        return [
+            ("delivery_note", self.delivery_note_input),
+            ("payment_terms", self.payment_terms_input),
+            ("reference_no", self.reference_no_input),
+            ("other_references", self.other_references_input),
+            ("buyer_order_no", self.buyer_order_no_input),
+            ("buyer_order_date", self.buyer_order_date_input),
+            ("dispatch_doc_no", self.dispatch_doc_no_input),
+            ("delivery_note_date", self.delivery_note_date_input),
+            ("dispatched_through", self.dispatched_through_input),
+            ("destination", self.destination_input),
+            ("place_of_supply", self.place_of_supply_input),
+            ("terms_of_delivery", self.terms_of_delivery_input),
+        ]
+
+    def _reset_dispatch_fields(self):
+        for _, w in self._dispatch_field_map():
+            w.clear()
+        if hasattr(self, 'dispatch_toggle_btn'):
+            self.dispatch_toggle_btn.setChecked(False)
+
+    def _build_invoice_pdf_data(self, session, sale, pdf_items, customer):
+        def get_set(k, default=""):
+            row = session.query(Setting).filter_by(key=k).first()
+            return row.value if row and row.value is not None else default
+
+        s_name = get_set('shop_name')
+        s_contact = get_set('shop_contact')
+        s_address = get_set('shop_address')
+        s_gst = get_set('shop_gst')
+        s_logo = get_set('shop_logo')
+        s_logo_val = s_logo if s_logo and os.path.exists(s_logo) else None
+
+        auto_s_state, auto_s_code = get_state_from_gstin(s_gst)
+        s_state = get_set('shop_state') or auto_s_state
+        s_state_code = get_set('shop_state_code') or auto_s_code
+
+        c_gst = customer.gst if customer else ""
+        auto_c_state, auto_c_code = get_state_from_gstin(c_gst)
+        c_state = auto_c_state or s_state
+        c_state_code = auto_c_code or s_state_code
+
+        # Bank details from settings, falling back to invoice bank or first configured BankAccount
+        b_holder = get_set('shop_bank_holder')
+        b_name = get_set('shop_bank_name')
+        b_acc = get_set('shop_bank_account')
+        b_ifsc = get_set('shop_bank_ifsc')
+        if not b_name and not b_acc:
+            bank_tx = session.query(BankTransaction).filter_by(source_type='sale', source_id=sale.id).first()
+            bank_obj = session.query(BankAccount).get(bank_tx.account_id) if bank_tx else session.query(BankAccount).first()
+            if bank_obj:
+                b_holder = b_holder or s_name
+                b_name = bank_obj.bank_name or ""
+                b_acc = bank_obj.account_number or ""
+
+        gst_active = bool(getattr(sale, 'gst_enabled', False))
+        return {
+            "shop_logo": s_logo_val,
+            "shop_name": s_name,
+            "shop_contact": s_contact,
+            "shop_address": s_address,
+            "shop_gst": s_gst,
+            "shop_email": get_set('shop_email'),
+            "shop_state": s_state,
+            "shop_state_code": s_state_code,
+            "shop_tagline": get_set('shop_tagline'),
+            "shop_jurisdiction": get_set('shop_jurisdiction'),
+            "invoice_warranty_note": get_set('invoice_warranty_note', 'WARRANTY HAS TO BE CLAIMED FROM MANUFACTURER ONLY'),
+            "shop_declaration": get_set('shop_declaration'),
+            "bank_holder": b_holder,
+            "bank_name": b_name,
+            "bank_account": b_acc,
+            "bank_ifsc": b_ifsc,
+            "invoice_number": sale.invoice_number,
+            "date": sale.date.strftime("%d-%b-%y") if sale.date else "",
+            "raw_date": sale.date.strftime("%Y-%m-%d") if sale.date else "",
+            "delivery_note": getattr(sale, 'delivery_note', '') or '',
+            "payment_terms": getattr(sale, 'payment_terms', '') or '',
+            "reference_no": getattr(sale, 'reference_no', '') or '',
+            "other_references": getattr(sale, 'other_references', '') or '',
+            "buyer_order_no": getattr(sale, 'buyer_order_no', '') or '',
+            "buyer_order_date": getattr(sale, 'buyer_order_date', '') or '',
+            "dispatch_doc_no": getattr(sale, 'dispatch_doc_no', '') or '',
+            "delivery_note_date": getattr(sale, 'delivery_note_date', '') or '',
+            "dispatched_through": getattr(sale, 'dispatched_through', '') or '',
+            "destination": getattr(sale, 'destination', '') or '',
+            "terms_of_delivery": getattr(sale, 'terms_of_delivery', '') or '',
+            "place_of_supply": getattr(sale, 'place_of_supply', '') or c_state or s_state,
+            "customer_name": customer.name if customer else "",
+            "customer_mobile": customer.mobile if customer else "",
+            "customer_address": customer.address if customer else "",
+            "customer_gst": c_gst,
+            "customer_state": c_state,
+            "customer_state_code": c_state_code,
+            "items": pdf_items,
+            "total_amount": sale.total_amount,
+            "paid_amount": sale.paid_amount,
+            "balance": sale.balance_receivable,
+            "round_off": float(getattr(sale, 'round_off', 0.0) or 0.0),
+            "gst_enabled": gst_active,
+            "gst_type": getattr(sale, 'gst_type', 'CGST+SGST') or 'CGST+SGST',
+            "taxable_amount": float(getattr(sale, 'taxable_amount', sale.total_amount) or 0.0),
+            "total_cgst": float(getattr(sale, 'total_cgst', 0.0) or 0.0),
+            "total_sgst": float(getattr(sale, 'total_sgst', 0.0) or 0.0),
+            "total_igst": float(getattr(sale, 'total_igst', 0.0) or 0.0),
+            "total_gst": float(getattr(sale, 'total_gst', 0.0) or 0.0),
+        }
 
     def save_sales_invoice(self):
         invoice_no = self.invoice_input.text().strip()
@@ -1138,34 +1397,7 @@ class SalesView(QWidget):
             QMessageBox.warning(self, "Validation Error", "Please add at least one product to the invoice.")
             return
 
-        # Determine if GST is active for this invoice (defaults to Local CGST+SGST)
-        gst_active = self.gst_globally_enabled and self.gst_enabled_checkbox.isChecked()
-        gst_type = "CGST+SGST"
-        
-        taxable_amount = 0.0
-        total_cgst = 0.0
-        total_sgst = 0.0
-        total_igst = 0.0
-        total_gst = 0.0
-
-        if gst_active:
-            for item in self.invoice_items:
-                taxable = (item["qty"] * item["rate"]) - item.get("discount", 0.0)
-                if taxable < 0:
-                    taxable = 0.0
-                gst_rate = item.get("gst_rate", 0.0)
-                tax_amt = taxable * (gst_rate / 100.0)
-                
-                taxable_amount += taxable
-                total_gst += tax_amt
-                total_cgst += tax_amt / 2.0
-                total_sgst += tax_amt / 2.0
-            total = taxable_amount + total_gst
-        else:
-            total = sum((item["qty"] * item["rate"]) - item.get("discount", 0.0) for item in self.invoice_items)
-            if total < 0:
-                total = 0.0
-            taxable_amount = total
+        gst_active, gst_type, taxable_amount, total_cgst, total_sgst, total_igst, total_gst, round_off, total = self._compute_totals()
 
         paid = self.paid_input.value()
         if paid > total + 0.001:
@@ -1264,12 +1496,15 @@ class SalesView(QWidget):
                 sale.paid_amount = paid
                 sale.balance_receivable = balance
                 sale.gst_enabled = gst_active
-                sale.gst_type = "CGST+SGST"
+                sale.gst_type = gst_type
                 sale.taxable_amount = taxable_amount
                 sale.total_cgst = total_cgst
                 sale.total_sgst = total_sgst
-                sale.total_igst = 0.0
+                sale.total_igst = total_igst
                 sale.total_gst = total_gst
+                sale.round_off = round_off
+                for attr, widget in self._dispatch_field_map():
+                    setattr(sale, attr, widget.text().strip() or None)
 
             else:
                 # Check duplicate invoice number
@@ -1301,6 +1536,7 @@ class SalesView(QWidget):
                         return
 
                 # Save Sales Master
+                dispatch_kwargs = {attr: (w.text().strip() or None) for attr, w in self._dispatch_field_map()}
                 sale = SalesMaster(
                     invoice_number=invoice_no,
                     date=bill_date,
@@ -1310,12 +1546,14 @@ class SalesView(QWidget):
                     paid_amount=paid,
                     balance_receivable=balance,
                     gst_enabled=gst_active,
-                    gst_type="CGST+SGST",
+                    gst_type=gst_type,
                     taxable_amount=taxable_amount,
                     total_cgst=total_cgst,
                     total_sgst=total_sgst,
-                    total_igst=0.0,
-                    total_gst=total_gst
+                    total_igst=total_igst,
+                    total_gst=total_gst,
+                    round_off=round_off,
+                    **dispatch_kwargs
                 )
                 session.add(sale)
                 session.flush()  # Populates sale.id safely within the transaction
@@ -1324,22 +1562,26 @@ class SalesView(QWidget):
             pdf_items = []
             for item in self.invoice_items:
                 g_rate = item.get("gst_rate", 0.0) if gst_active else 0.0
-                taxable_val = (item["qty"] * item["rate"]) - item.get("discount", 0.0)
-                if taxable_val < 0:
-                    taxable_val = 0.0
-                tax_amt = taxable_val * (g_rate / 100.0)
+                taxable_val = max(0.0, (item["qty"] * item["rate"]) - item.get("discount", 0.0))
+                tax_amt = round(taxable_val * (g_rate / 100.0), 2) if gst_active else 0.0
                 
                 cgst_amt = 0.0
                 sgst_amt = 0.0
                 igst_amt = 0.0
                 if gst_active:
-                    cgst_amt = tax_amt / 2.0
-                    sgst_amt = tax_amt / 2.0
+                    if gst_type == "IGST":
+                        igst_amt = tax_amt
+                    else:
+                        cgst_amt = round(tax_amt / 2.0, 2)
+                        sgst_amt = round(tax_amt - cgst_amt, 2)
 
                 prod = session.query(Product).get(item["product_id"])
                 item_base_qty = item.get("base_qty")
                 if item_base_qty is None:
                     item_base_qty = calculate_base_qty(prod, item["qty"], item.get("unit"), session)
+
+                hsn_val = item.get("hsn_code") or (getattr(prod, 'hsn_code', None) if prod else None) or ""
+                sn_val = item.get("serial_no", "")
 
                 s_item = SalesItem(
                     sales_id=sale.id,
@@ -1349,6 +1591,8 @@ class SalesView(QWidget):
                     rate=item["rate"],
                     discount=item["discount"],
                     unit=item.get("unit", "Pcs"),
+                    hsn_code=hsn_val or None,
+                    serial_no=sn_val or None,
                     gst_rate=g_rate,
                     cgst_amount=cgst_amt,
                     sgst_amount=sgst_amt,
@@ -1363,14 +1607,21 @@ class SalesView(QWidget):
                     if dispatch_godown_id:
                         adjust_godown_stock(session, dispatch_godown_id, prod.id, -item_base_qty)
                     bm = getattr(prod, 'brand_model', None) or getattr(prod, 'brand', '') or ''
-                    p_name = f"{prod.name} ({bm})" if bm else prod.name
+                    p_name = f"{prod.name} ({bm})" if bm and bm.lower() not in prod.name.lower() else prod.name
                 else:
                     p_name = f"Unknown Product (ID: {item['product_id']})"
 
+                unit_name = item.get('unit', 'Pcs') or 'Pcs'
+                rate_incl = round(item["rate"] * (1.0 + (g_rate / 100.0)), 2) if gst_active else item["rate"]
                 pdf_items.append({
                     "name": p_name,
-                    "qty": f"{item['qty']:g} {item.get('unit', 'Pcs')}",
+                    "serial_no": sn_val,
+                    "hsn_code": hsn_val,
+                    "qty_num": item["qty"],
+                    "unit": unit_name,
+                    "qty": f"{item['qty']:g} {unit_name}",
                     "rate": item["rate"],
+                    "rate_incl_tax": rate_incl,
                     "discount": item["discount"],
                     "gst_rate": g_rate,
                     "tax_amount": tax_amt,
@@ -1413,39 +1664,7 @@ class SalesView(QWidget):
 
             session.commit()
 
-            # Retrieve Settings details for PDF Header
-            s_name = session.query(Setting).filter_by(key='shop_name').first().value
-            s_contact = session.query(Setting).filter_by(key='shop_contact').first().value
-            s_address = session.query(Setting).filter_by(key='shop_address').first().value
-            s_gst = session.query(Setting).filter_by(key='shop_gst').first().value
-            s_logo_setting = session.query(Setting).filter_by(key='shop_logo').first()
-            s_logo_val = s_logo_setting.value if s_logo_setting and s_logo_setting.value and os.path.exists(s_logo_setting.value) else None
-
-            # Prepare Invoice PDF data
-            pdf_data = {
-                "shop_logo": s_logo_val,
-                "shop_name": s_name,
-                "shop_contact": s_contact,
-                "shop_address": s_address,
-                "shop_gst": s_gst,
-                "invoice_number": invoice_no,
-                "date": bill_date.strftime("%Y-%m-%d"),
-                "customer_name": customer.name,
-                "customer_mobile": customer.mobile,
-                "customer_address": customer.address,
-                "customer_gst": customer.gst,
-                "items": pdf_items,
-                "total_amount": total,
-                "paid_amount": paid,
-                "balance": balance,
-                "gst_enabled": gst_active,
-                "gst_type": "CGST+SGST",
-                "taxable_amount": taxable_amount,
-                "total_cgst": total_cgst,
-                "total_sgst": total_sgst,
-                "total_igst": total_igst,
-                "total_gst": total_gst
-            }
+            pdf_data = self._build_invoice_pdf_data(session, sale, pdf_items, customer)
 
             # Prompt user to save PDF
             os.makedirs("invoices", exist_ok=True)
@@ -1491,6 +1710,7 @@ class SalesView(QWidget):
             self.paid_input.setValue(0.0)
             self.qty_input.setValue(1)
             self.discount_input.setValue(0.0)
+            self._reset_dispatch_fields()
             self.refresh_data()
 
         except Exception as e:
@@ -1685,31 +1905,33 @@ class SalesView(QWidget):
             if not sale:
                 QMessageBox.warning(self, "Error", "Invoice not found.")
                 return
-                
-            # Retrieve Settings details
-            s_name = session.query(Setting).filter_by(key='shop_name').first().value
-            s_contact = session.query(Setting).filter_by(key='shop_contact').first().value
-            s_address = session.query(Setting).filter_by(key='shop_address').first().value
-            s_gst = session.query(Setting).filter_by(key='shop_gst').first().value
 
-            # Prepare items list
             pdf_items = []
             gst_active = getattr(sale, 'gst_enabled', False) or False
             for item in sale.items:
                 if item.product:
                     bm = getattr(item.product, 'brand_model', None) or getattr(item.product, 'brand', '') or ''
-                    p_name = f"{item.product.name} ({bm})" if bm else item.product.name
+                    p_name = f"{item.product.name} ({bm})" if bm and bm.lower() not in item.product.name.lower() else item.product.name
                 else:
                     p_name = f"Unknown Product (ID: {item.product_id})"
 
                 g_rate = getattr(item, 'gst_rate', 0.0) or 0.0
                 tax_amt = getattr(item, 'tax_amount', 0.0) or 0.0
                 taxable_val = getattr(item, 'taxable_value', (item.qty * item.rate) - item.discount) or ((item.qty * item.rate) - item.discount)
+                unit_name = getattr(item, 'unit', 'Pcs') or 'Pcs'
+                hsn_val = getattr(item, 'hsn_code', None) or (getattr(item.product, 'hsn_code', None) if item.product else None) or ""
+                sn_val = getattr(item, 'serial_no', None) or ""
+                rate_incl = round(item.rate * (1.0 + (g_rate / 100.0)), 2) if gst_active else item.rate
 
                 pdf_items.append({
                     "name": p_name,
-                    "qty": f"{item.qty} {getattr(item, 'unit', 'Pcs') or 'Pcs'}",
+                    "serial_no": sn_val,
+                    "hsn_code": hsn_val,
+                    "qty_num": item.qty,
+                    "unit": unit_name,
+                    "qty": f"{item.qty:g} {unit_name}",
                     "rate": item.rate,
+                    "rate_incl_tax": rate_incl,
                     "discount": item.discount,
                     "gst_rate": g_rate,
                     "tax_amount": tax_amt,
@@ -1717,34 +1939,7 @@ class SalesView(QWidget):
                     "total": (taxable_val + tax_amt) if gst_active else ((item.qty * item.rate) - item.discount)
                 })
 
-            s_logo_setting = session.query(Setting).filter_by(key='shop_logo').first()
-            s_logo_val = s_logo_setting.value if s_logo_setting and s_logo_setting.value and os.path.exists(s_logo_setting.value) else None
-
-            # Prepare Invoice PDF data
-            pdf_data = {
-                "shop_logo": s_logo_val,
-                "shop_name": s_name,
-                "shop_contact": s_contact,
-                "shop_address": s_address,
-                "shop_gst": s_gst,
-                "invoice_number": sale.invoice_number,
-                "date": sale.date.strftime("%Y-%m-%d"),
-                "customer_name": sale.customer.name,
-                "customer_mobile": sale.customer.mobile,
-                "customer_address": sale.customer.address,
-                "customer_gst": sale.customer.gst,
-                "items": pdf_items,
-                "total_amount": sale.total_amount,
-                "paid_amount": sale.paid_amount,
-                "balance": sale.balance_receivable,
-                "gst_enabled": gst_active,
-                "gst_type": getattr(sale, 'gst_type', 'CGST+SGST') or 'CGST+SGST',
-                "taxable_amount": getattr(sale, 'taxable_amount', sale.total_amount) or sale.total_amount,
-                "total_cgst": getattr(sale, 'total_cgst', 0.0) or 0.0,
-                "total_sgst": getattr(sale, 'total_sgst', 0.0) or 0.0,
-                "total_igst": getattr(sale, 'total_igst', 0.0) or 0.0,
-                "total_gst": getattr(sale, 'total_gst', 0.0) or 0.0
-            }
+            pdf_data = self._build_invoice_pdf_data(session, sale, pdf_items, sale.customer)
 
             os.makedirs("invoices", exist_ok=True)
             path = os.path.abspath(f"invoices/{sale.invoice_number}.pdf")
@@ -1891,9 +2086,21 @@ class SalesView(QWidget):
                 
             self.paid_input.setValue(sale.paid_amount)
             
-            # Load GST settings
+            # Load GST settings & dispatch fields
             is_gst = getattr(sale, 'gst_enabled', False) or False
             self.gst_enabled_checkbox.setChecked(is_gst)
+            if hasattr(self, 'gst_type_combo'):
+                self.gst_type_combo.setCurrentText(getattr(sale, 'gst_type', 'CGST+SGST') or 'CGST+SGST')
+            if hasattr(self, 'auto_round_off_check'):
+                self.auto_round_off_check.setChecked(abs(float(getattr(sale, 'round_off', 0.0) or 0.0)) > 0.001)
+            has_dispatch = False
+            for attr, widget in self._dispatch_field_map():
+                val = getattr(sale, attr, '') or ''
+                widget.setText(val)
+                if val:
+                    has_dispatch = True
+            if hasattr(self, 'dispatch_toggle_btn'):
+                self.dispatch_toggle_btn.setChecked(has_dispatch)
 
             # Load items
             self.invoice_items = []
@@ -1902,6 +2109,8 @@ class SalesView(QWidget):
                 self.invoice_items.append({
                     "product_id": item.product_id,
                     "product_code": item.product.product_code if item.product else "-",
+                    "serial_no": getattr(item, 'serial_no', '') or '',
+                    "hsn_code": getattr(item, 'hsn_code', '') or (item.product.hsn_code if item.product else '') or '',
                     "name": item.product.name if item.product else f"Unknown Product (ID: {item.product_id})",
                     "qty": item.qty,
                     "base_qty": b_qty,
@@ -1945,4 +2154,5 @@ class SalesView(QWidget):
         self.paid_input.setValue(0.0)
         self.qty_input.setValue(1)
         self.discount_input.setValue(0.0)
+        self._reset_dispatch_fields()
         self.refresh_data()

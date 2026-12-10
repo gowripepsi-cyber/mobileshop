@@ -420,6 +420,12 @@ def init_db():
             conn.execute(text("ALTER TABLE purchase_master ADD COLUMN total_igst REAL DEFAULT 0.0"))
             conn.execute(text("ALTER TABLE purchase_master ADD COLUMN total_gst REAL DEFAULT 0.0"))
 
+    # Schema migration: check and add missing columns to products table
+    prod_cols = [c['name'] for c in inspector.get_columns('products')]
+    if 'hsn_code' not in prod_cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE products ADD COLUMN hsn_code TEXT"))
+
     # Schema migration: check and add GST columns to sales_master
     sales_master_cols = [c['name'] for c in inspector.get_columns('sales_master')]
     if 'gst_enabled' not in sales_master_cols:
@@ -432,7 +438,28 @@ def init_db():
             conn.execute(text("ALTER TABLE sales_master ADD COLUMN total_igst REAL DEFAULT 0.0"))
             conn.execute(text("ALTER TABLE sales_master ADD COLUMN total_gst REAL DEFAULT 0.0"))
 
-    # Schema migration: check and add GST columns to line items
+    # Schema migration: check and add Tally/GST invoice metadata columns to sales_master
+    sales_extra_cols = [
+        ("round_off", "REAL DEFAULT 0.0"),
+        ("delivery_note", "TEXT"),
+        ("payment_terms", "TEXT"),
+        ("reference_no", "TEXT"),
+        ("other_references", "TEXT"),
+        ("buyer_order_no", "TEXT"),
+        ("buyer_order_date", "TEXT"),
+        ("dispatch_doc_no", "TEXT"),
+        ("delivery_note_date", "TEXT"),
+        ("dispatched_through", "TEXT"),
+        ("destination", "TEXT"),
+        ("terms_of_delivery", "TEXT"),
+        ("place_of_supply", "TEXT"),
+    ]
+    with engine.begin() as conn:
+        for col_name, col_def in sales_extra_cols:
+            if col_name not in sales_master_cols:
+                conn.execute(text(f"ALTER TABLE sales_master ADD COLUMN {col_name} {col_def}"))
+
+    # Schema migration: check and add GST & invoice detail columns to line items
     for tbl in ('purchase_items', 'sales_items', 'purchase_return_items', 'sales_return_items'):
         cols = [c['name'] for c in inspector.get_columns(tbl)]
         if 'gst_rate' not in cols:
@@ -443,6 +470,12 @@ def init_db():
                 conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN igst_amount REAL DEFAULT 0.0"))
                 conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN tax_amount REAL DEFAULT 0.0"))
                 conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN taxable_value REAL DEFAULT 0.0"))
+        if tbl == 'sales_items':
+            with engine.begin() as conn:
+                if 'hsn_code' not in cols:
+                    conn.execute(text("ALTER TABLE sales_items ADD COLUMN hsn_code TEXT"))
+                if 'serial_no' not in cols:
+                    conn.execute(text("ALTER TABLE sales_items ADD COLUMN serial_no TEXT"))
 
     # Schema migration: check and add godown_id to master tables
     for tbl in ('purchase_master', 'sales_master', 'existing_stock_master', 'purchase_return_master', 'sales_return_master'):
@@ -546,6 +579,23 @@ def init_db():
         theme_color = session.query(Setting).filter_by(key='theme_color').first()
         if not theme_color:
             session.add(Setting(key='theme_color', value='#8fd53b'))
+
+        invoice_defaults = {
+            'shop_email': '',
+            'shop_state': '',
+            'shop_state_code': '',
+            'shop_bank_holder': '',
+            'shop_bank_name': '',
+            'shop_bank_account': '',
+            'shop_bank_ifsc': '',
+            'shop_jurisdiction': '',
+            'shop_tagline': '',
+            'invoice_warranty_note': 'WARRANTY HAS TO BE CLAIMED FROM MANUFACTURER ONLY',
+            'shop_declaration': 'We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct. All items warranty by direct company service center.',
+        }
+        for k, v in invoice_defaults.items():
+            if not session.query(Setting).filter_by(key=k).first():
+                session.add(Setting(key=k, value=v))
 
         # 5. Seed default categories if empty or missing requested standard categories
         default_categories = [

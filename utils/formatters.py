@@ -67,3 +67,90 @@ def format_inr(val, decimals=2, symbol=False):
     else:
         return f"-{res}" if is_negative else res
 
+
+INDIAN_STATE_CODES = {
+    "01": "Jammu & Kashmir", "02": "Himachal Pradesh", "03": "Punjab",
+    "04": "Chandigarh", "05": "Uttarakhand", "06": "Haryana",
+    "07": "Delhi", "08": "Rajasthan", "09": "Uttar Pradesh",
+    "10": "Bihar", "11": "Sikkim", "12": "Arunachal Pradesh",
+    "13": "Nagaland", "14": "Manipur", "15": "Mizoram",
+    "16": "Tripura", "17": "Meghalaya", "18": "Assam",
+    "19": "West Bengal", "20": "Jharkhand", "21": "Odisha",
+    "22": "Chhattisgarh", "23": "Madhya Pradesh", "24": "Gujarat",
+    "25": "Daman & Diu", "26": "Dadra & Nagar Haveli and Daman & Diu",
+    "27": "Maharashtra", "29": "Karnataka", "30": "Goa",
+    "31": "Lakshadweep", "32": "Kerala", "33": "Tamil Nadu",
+    "34": "Puducherry", "35": "Andaman & Nicobar Islands",
+    "36": "Telangana", "37": "Andhra Pradesh", "38": "Ladakh",
+}
+
+
+def get_state_from_gstin(gstin):
+    """Return (state_name, state_code) from the first two digits of a GSTIN."""
+    if not gstin:
+        return ("", "")
+    code = str(gstin).strip()[:2]
+    if code in INDIAN_STATE_CODES:
+        return (INDIAN_STATE_CODES[code], code)
+    return ("", "")
+
+
+def _int_to_indian_words(n):
+    ones = [
+        "", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+        "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen",
+        "Seventeen", "Eighteen", "Nineteen",
+    ]
+    tens = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"]
+
+    def two_digits(num):
+        if num == 0:
+            return ""
+        if num < 20:
+            return ones[num]
+        return (tens[num // 10] + (" " + ones[num % 10] if num % 10 else "")).strip()
+
+    def three_digits(num):
+        if num == 0:
+            return ""
+        parts = []
+        if num >= 100:
+            parts.append(f"{ones[num // 100]} Hundred")
+            num %= 100
+        if num > 0:
+            parts.append(two_digits(num))
+        return " ".join(parts)
+
+    if n == 0:
+        return "Zero"
+
+    parts = []
+    crore = n // 10000000
+    n %= 10000000
+    lakh = n // 100000
+    n %= 100000
+    thousand = n // 1000
+    n %= 1000
+    if crore:
+        parts.append(f"{_int_to_indian_words(crore)} Crore")
+    if lakh:
+        parts.append(f"{two_digits(lakh)} Lakh")
+    if thousand:
+        parts.append(f"{two_digits(thousand)} Thousand")
+    if n:
+        parts.append(three_digits(n))
+    return " ".join(parts).strip()
+
+
+def amount_to_words_inr(amount):
+    """Convert a rupee amount to Tally-style words, e.g. 'INR Six Thousand Four Hundred Five Only'."""
+    val = abs(float(amount or 0.0))
+    total_paise = int(round(val * 100))
+    rupees = total_paise // 100
+    paise = total_paise % 100
+    rupee_words = _int_to_indian_words(rupees)
+    if paise > 0:
+        paise_words = _int_to_indian_words(paise)
+        return f"INR {rupee_words} and {paise_words} paise Only"
+    return f"INR {rupee_words} Only"
+

@@ -722,7 +722,7 @@ class ProductDialog(QDialog):
         self.default_category = default_category
         self._current_sub_unit = None
         self.setWindowTitle("Edit Product" if product else "Add New Product")
-        self.resize(500, 480)
+        self.resize(500, 520)
         self.init_ui()
 
     def load_categories(self, select_category=None):
@@ -947,6 +947,9 @@ class ProductDialog(QDialog):
         init_unit = self.product.unit if self.product else "Pcs"
         self.load_units(select_unit=init_unit)
 
+        self.hsn_input = QLineEdit()
+        self.hsn_input.setPlaceholderText("e.g. 85044090 (optional)")
+
         self.low_limit_spin = QSpinBox()
         self.low_limit_spin.setRange(0, 99999)
         self.low_limit_spin.setFixedHeight(36)
@@ -1019,6 +1022,7 @@ class ProductDialog(QDialog):
         form_layout.addRow("Category *:", cat_layout)
         form_layout.addRow("Brand / Model *:", brand_layout)
         form_layout.addRow("Unit *:", unit_layout)
+        form_layout.addRow("HSN / SAC Code:", self.hsn_input)
         form_layout.addRow("Low Stock Alert Limit *:", self.low_limit_spin)
 
         layout.addLayout(form_layout)
@@ -1056,6 +1060,7 @@ class ProductDialog(QDialog):
                 self.unit_combo.setCurrentIndex(u_idx)
             else:
                 self.unit_combo.setEditText(unit_val)
+            self.hsn_input.setText(getattr(self.product, 'hsn_code', '') or "")
             self.low_limit_spin.setValue(self.product.low_stock_limit if self.product.low_stock_limit is not None else 5)
             if self.product.unit_conversion_qty and self.product.unit_conversion_qty > 0:
                 self.conversion_rate_spin.setValue(float(self.product.unit_conversion_qty))
@@ -1099,6 +1104,7 @@ class ProductDialog(QDialog):
         category = self.category_combo.currentText().strip() or "General"
         brand_model = self.brand_combo.currentText().strip()
         unit = self.unit_combo.currentText().strip() or "Pcs"
+        hsn_code = self.hsn_input.text().strip() or None
         low_limit = self.low_limit_spin.value()
 
         if not name:
@@ -1138,6 +1144,7 @@ class ProductDialog(QDialog):
                 prod.brand = brand_model
                 prod.model = brand_model
                 prod.unit = unit
+                prod.hsn_code = hsn_code
                 prod.sub_unit = sub_unit
                 prod.unit_conversion_qty = conversion_qty
                 prod.low_stock_limit = low_limit
@@ -1151,6 +1158,7 @@ class ProductDialog(QDialog):
                     brand=brand_model,
                     model=brand_model,
                     unit=unit,
+                    hsn_code=hsn_code,
                     sub_unit=sub_unit,
                     unit_conversion_qty=conversion_qty,
                     purchase_price=0.0,

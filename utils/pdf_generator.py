@@ -1,8 +1,9 @@
 import os
-from utils.formatters import format_inr
-from reportlab.lib.pagesizes import letter
+from xml.sax.saxutils import escape as xml_escape
+from utils.formatters import format_inr, amount_to_words_inr
+from reportlab.lib.pagesizes import letter, A4
 from reportlab.platypus.flowables import HRFlowable
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, PageBreak
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
 from reportlab.pdfbase import pdfmetrics
@@ -44,272 +45,511 @@ def _init_pdf_fonts():
 _init_pdf_fonts()
 
 
+def _esc(val):
+    return xml_escape(str(val or ""))
+
+
+def _build_sales_invoice_copy(invoice_data, copy_label):
+    """Build one complete Tally-style Tax Invoice page flowable list."""
+    p_normal = ParagraphStyle('TallyNormal', fontName=FONT_REGULAR, fontSize=7.8, leading=10, textColor=colors.black)
+    p_bold = ParagraphStyle('TallyBold', fontName=FONT_BOLD, fontSize=7.8, leading=10, textColor=colors.black)
+    p_small = ParagraphStyle('TallySmall', fontName=FONT_REGULAR, fontSize=7.0, leading=9, textColor=colors.black)
+    p_small_bold = ParagraphStyle('TallySmallBold', fontName=FONT_BOLD, fontSize=7.2, leading=9.2, textColor=colors.black)
+    p_center = ParagraphStyle('TallyCenter', fontName=FONT_REGULAR, fontSize=7.8, leading=10, textColor=colors.black, alignment=1)
+    p_center_bold = ParagraphStyle('TallyCenterBold', fontName=FONT_BOLD, fontSize=7.8, leading=10, textColor=colors.black, alignment=1)
+    p_right = ParagraphStyle('TallyRight', fontName=FONT_REGULAR, fontSize=7.8, leading=10, textColor=colors.black, alignment=2)
+    p_right_bold = ParagraphStyle('TallyRightBold', fontName=FONT_BOLD, fontSize=7.8, leading=10, textColor=colors.black, alignment=2)
+    p_title = ParagraphStyle('TallyTitle', fontName=FONT_BOLD, fontSize=11, leading=13, textColor=colors.black, alignment=1)
+    p_tagline = ParagraphStyle('TallyTagline', fontName=FONT_REGULAR, fontSize=7.0, leading=9, textColor=colors.black, alignment=1)
+    p_copy = ParagraphStyle('TallyCopy', fontName=FONT_REGULAR, fontSize=7.5, leading=10, textColor=colors.black, alignment=2)
+    p_item_hdr = ParagraphStyle('TallyItemHdr', fontName=FONT_REGULAR, fontSize=7.6, leading=9.5, textColor=colors.black, alignment=1)
+    p_footer_center = ParagraphStyle('TallyFooterCenter', fontName=FONT_REGULAR, fontSize=7.2, leading=9.5, textColor=colors.black, alignment=1)
+
+    is_gst = bool(invoice_data.get('gst_enabled'))
+    gst_type = invoice_data.get('gst_type', 'CGST+SGST') or 'CGST+SGST'
+    tagline = (invoice_data.get('shop_tagline') or '').strip()
+
+    elements = []
+
+    # 1. Top Title Row (centered title + right copy label)
+    title_html = f"<b>{'Tax Invoice' if is_gst else 'Invoice'}</b>"
+    if tagline:
+        title_cell = [Paragraph(title_html, p_title), Paragraph(_esc(tagline), p_tagline)]
+    else:
+        title_cell = Paragraph(title_html, p_title)
+    top_tbl = Table([[Paragraph("", p_small), title_cell, Paragraph(f"<i>{_esc(copy_label)}</i>", p_copy)]], colWidths=[150, 247, 150])
+    top_tbl.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('TOPPADDING', (0, 0), (-1, -1), 0),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+        ('LEFTPADDING', (0, 0), (-1, -1), 0),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+    ]))
+    elements.append(top_tbl)
+
+    # 2. Seller + Buyer (Left 295pt) & Invoice Metadata (Right 252pt)
+    shop_name = invoice_data.get('shop_name') or ''
+    shop_addr = invoice_data.get('shop_address') or ''
+    shop_contact = invoice_data.get('shop_contact') or ''
+    shop_gst = invoice_data.get('shop_gst') or ''
+    shop_state = invoice_data.get('shop_state') or ''
+    shop_state_code = invoice_data.get('shop_state_code') or ''
+    shop_email = invoice_data.get('shop_email') or ''
+
+    seller_lines = [f"<b>{_esc(shop_name)}</b>"]
+    if shop_addr:
+        seller_lines.append(_esc(shop_addr))
+    if shop_contact:
+        seller_lines.append(f"Contact : {_esc(shop_contact)}")
+    if shop_gst:
+        seller_lines.append(f"GSTIN/UIN: {_esc(shop_gst)}")
+    if shop_state or shop_state_code:
+        code_part = f", Code : {_esc(shop_state_code)}" if shop_state_code else ""
+        seller_lines.append(f"State Name : {_esc(shop_state)}{code_part}")
+    if shop_email:
+        seller_lines.append(f"E-Mail : {_esc(shop_email)}")
+    seller_para = Paragraph("<br/>".join(seller_lines), p_normal)
+
+    logo_path = invoice_data.get('shop_logo')
+    if logo_path and os.path.exists(logo_path):
+        try:
+            logo_img = RLImage(logo_path, width=44, height=44)
+            seller_block = Table([[logo_img, seller_para]], colWidths=[50, 237])
+            seller_block.setStyle(TableStyle([
+                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                ('LEFTPADDING', (0, 0), (-1, -1), 0),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 2),
+                ('TOPPADDING', (0, 0), (-1, -1), 0),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+            ]))
+        except Exception:
+            seller_block = seller_para
+    else:
+        seller_block = seller_para
+
+    cust_name = invoice_data.get('customer_name') or ''
+    cust_addr = invoice_data.get('customer_address') or ''
+    cust_mob = invoice_data.get('customer_mobile') or ''
+    cust_gst = invoice_data.get('customer_gst') or ''
+    cust_state = invoice_data.get('customer_state') or ''
+    cust_code = invoice_data.get('customer_state_code') or ''
+    pos = invoice_data.get('place_of_supply') or cust_state
+
+    buyer_lines = [
+        "Buyer (Bill to)",
+        f"<b>{_esc(cust_name)}</b>",
+    ]
+    addr_mob = ", ".join([x for x in [cust_addr, cust_mob] if x and x != "N/A"])
+    if addr_mob:
+        buyer_lines.append(_esc(addr_mob))
+    if cust_gst:
+        buyer_lines.append(f"GSTIN/UIN : {_esc(cust_gst)}")
+    if cust_state or cust_code:
+        c_code_part = f", Code : {_esc(cust_code)}" if cust_code else ""
+        buyer_lines.append(f"State Name : {_esc(cust_state)}{c_code_part}")
+    if pos:
+        buyer_lines.append(f"Place of Supply : {_esc(pos)}")
+    buyer_para = Paragraph("<br/>".join(buyer_lines), p_normal)
+
+    left_party_tbl = Table([[seller_block], [buyer_para]], colWidths=[295])
+    left_party_tbl.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('LINEBELOW', (0, 0), (0, 0), 0.5, colors.black),
+        ('LEFTPADDING', (0, 0), (-1, -1), 4),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+        ('TOPPADDING', (0, 0), (-1, -1), 3),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+    ]))
+
+    def meta_cell(lbl, val, bold_val=False):
+        v_html = f"<b>{_esc(val)}</b>" if (bold_val and val) else _esc(val)
+        return Paragraph(f"<font size=7.0>{_esc(lbl)}</font><br/>{v_html or '&nbsp;'}", p_normal)
+
+    pay_terms = invoice_data.get('payment_terms') or ''
+    meta_rows = [
+        [meta_cell("Invoice No.", invoice_data.get('invoice_number', ''), True),
+         meta_cell("Dated", invoice_data.get('date', ''), True)],
+        [meta_cell("Delivery Note", invoice_data.get('delivery_note', '')),
+         meta_cell("Mode/Terms of Payment", pay_terms)],
+        [meta_cell("Reference No. & Date.", invoice_data.get('reference_no', '')),
+         meta_cell("Other References", invoice_data.get('other_references', ''))],
+        [meta_cell("Buyer's Order No.", invoice_data.get('buyer_order_no', '')),
+         meta_cell("Dated", invoice_data.get('buyer_order_date', ''))],
+        [meta_cell("Dispatch Doc No.", invoice_data.get('dispatch_doc_no', ''), True),
+         meta_cell("Delivery Note Date", invoice_data.get('delivery_note_date', ''))],
+        [meta_cell("Dispatched through", invoice_data.get('dispatched_through', ''), True),
+         meta_cell("Destination", invoice_data.get('destination', ''))],
+        [meta_cell("Terms of Delivery", invoice_data.get('terms_of_delivery', '')), ""],
+    ]
+    meta_tbl = Table(meta_rows, colWidths=[126, 126])
+    meta_tbl.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('SPAN', (0, 6), (1, 6)),
+        ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.black),
+        ('LEFTPADDING', (0, 0), (-1, -1), 4),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+        ('TOPPADDING', (0, 0), (-1, -1), 2),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+    ]))
+
+    header_box = Table([[left_party_tbl, meta_tbl]], colWidths=[295, 252])
+    header_box.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('BOX', (0, 0), (-1, -1), 0.7, colors.black),
+        ('LINEBEFORE', (1, 0), (1, 0), 0.5, colors.black),
+        ('LEFTPADDING', (0, 0), (-1, -1), 0),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+        ('TOPPADDING', (0, 0), (-1, -1), 0),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+    ]))
+    elements.append(header_box)
+
+    # 3. Main Items Grid (9 cols summing to 547pt)
+    col_w = [22, 196, 52, 34, 48, 56, 51, 26, 62]
+    item_rows = [[
+        Paragraph("Sl<br/>No.", p_item_hdr),
+        Paragraph("Description of Goods", p_item_hdr),
+        Paragraph("HSN/SAC", p_item_hdr),
+        Paragraph("GST<br/>Rate", p_item_hdr),
+        Paragraph("Quantity", p_item_hdr),
+        Paragraph("Rate<br/><font size=6.5>(Incl. of Tax)</font>", p_item_hdr),
+        Paragraph("Rate", p_item_hdr),
+        Paragraph("per", p_item_hdr),
+        Paragraph("Amount", p_item_hdr),
+    ]]
+
+    items = invoice_data.get('items', [])
+    total_qty_by_unit = {}
+    gst_rates_seen = set()
+
+    for idx, item in enumerate(items, start=1):
+        name_html = f"<b>{_esc(item.get('name', ''))}</b>"
+        sn = (item.get('serial_no') or '').strip()
+        if sn and sn != "-":
+            name_html += f"<br/><i>&nbsp;&nbsp;{_esc(sn)}</i>"
+
+        hsn = (item.get('hsn_code') or '').strip()
+        g_rate = float(item.get('gst_rate', 0.0) or 0.0)
+        if is_gst:
+            gst_rates_seen.add(g_rate)
+
+        qty_num = item.get('qty_num')
+        unit_str = item.get('unit') or ''
+        if qty_num is None:
+            raw_qty = str(item.get('qty', '1'))
+            parts = raw_qty.split(None, 1)
+            try:
+                qty_num = float(parts[0])
+            except Exception:
+                qty_num = 1.0
+            if not unit_str and len(parts) > 1:
+                unit_str = parts[1]
+        unit_str = unit_str or "Nos"
+        total_qty_by_unit[unit_str] = total_qty_by_unit.get(unit_str, 0.0) + float(qty_num)
+
+        rate_excl = float(item.get('rate', 0.0) or 0.0)
+        rate_incl = float(item.get('rate_incl_tax') if item.get('rate_incl_tax') is not None else (rate_excl * (1.0 + g_rate / 100.0) if is_gst else rate_excl))
+        taxable_val = float(item.get('taxable_value') if item.get('taxable_value') is not None else max(0.0, (float(qty_num) * rate_excl) - float(item.get('discount', 0.0) or 0.0)))
+
+        item_rows.append([
+            Paragraph(str(idx), p_center),
+            Paragraph(name_html, p_normal),
+            Paragraph(_esc(hsn), p_center),
+            Paragraph(f"{g_rate:g} %" if is_gst else "0 %", p_center),
+            Paragraph(f"<b>{float(qty_num):g} {_esc(unit_str)}</b>", p_center_bold),
+            Paragraph(format_inr(rate_incl), p_right),
+            Paragraph(format_inr(rate_excl), p_right),
+            Paragraph(_esc(unit_str), p_center),
+            Paragraph(f"<b>{format_inr(taxable_val)}</b>", p_right_bold),
+        ])
+
+    # Taxable Subtotal row inside grid
+    taxable_total = float(invoice_data.get('taxable_amount', 0.0) or 0.0)
+    subtotal_row_idx = len(item_rows)
+    item_rows.append(["", "", "", "", "", "", "", "", Paragraph(format_inr(taxable_total), p_right)])
+
+    # Tax lines (CGST/SGST or IGST)
+    if is_gst:
+        uniform_rate = list(gst_rates_seen)[0] if len(gst_rates_seen) == 1 else None
+        if gst_type == "IGST":
+            igst_amt = float(invoice_data.get('total_igst', 0.0) or 0.0)
+            rate_lbl = f" @ {uniform_rate:g}%" if uniform_rate is not None else ""
+            rate_col = f"{uniform_rate:g}" if uniform_rate is not None else ""
+            item_rows.append([
+                "", Paragraph(f"<i><b>Output Igst{rate_lbl}</b></i>", p_right_bold),
+                "", "", "", "", Paragraph(rate_col, p_right), Paragraph("%", p_center),
+                Paragraph(f"<b>{format_inr(igst_amt)}</b>", p_right_bold)
+            ])
+        else:
+            cgst_amt = float(invoice_data.get('total_cgst', 0.0) or 0.0)
+            sgst_amt = float(invoice_data.get('total_sgst', 0.0) or 0.0)
+            half_rate = (uniform_rate / 2.0) if uniform_rate is not None else None
+            rate_lbl = f" @ {half_rate:g}%" if half_rate is not None else ""
+            rate_col = f"{half_rate:g}" if half_rate is not None else ""
+            item_rows.append([
+                "", Paragraph(f"<i><b>Output Cgst{rate_lbl}</b></i>", p_right_bold),
+                "", "", "", "", Paragraph(rate_col, p_right), Paragraph("%", p_center),
+                Paragraph(f"<b>{format_inr(cgst_amt)}</b>", p_right_bold)
+            ])
+            item_rows.append([
+                "", Paragraph(f"<i><b>Output Sgst{rate_lbl}</b></i>", p_right_bold),
+                "", "", "", "", Paragraph(rate_col, p_right), Paragraph("%", p_center),
+                Paragraph(f"<b>{format_inr(sgst_amt)}</b>", p_right_bold)
+            ])
+
+    # Round Off line if non-zero
+    round_off = float(invoice_data.get('round_off', 0.0) or 0.0)
+    if abs(round_off) > 0.001:
+        ro_disp = f"{round_off:.2f}" if round_off >= 0 else f"(-) {abs(round_off):.2f}"
+        item_rows.append([
+            "", Paragraph("<i><b>Round Off</b></i>", p_right_bold),
+            "", "", "", "", "", "", Paragraph(f"<b>{ro_disp}</b>", p_right_bold)
+        ])
+
+    # Warranty note inside Description
+    warranty_note = (invoice_data.get('invoice_warranty_note') or '').strip()
+    if warranty_note:
+        item_rows.append(["", Paragraph(f"<i>{_esc(warranty_note)}</i>", p_small), "", "", "", "", "", "", ""])
+
+    # Dynamic spacer row to fill Tally body cleanly without overflowing 1 page
+    spacer_h = max(14, 155 - (len(items) * 24))
+    spacer_row_idx = len(item_rows)
+    item_rows.append(["", "", "", "", "", "", "", "", ""])
+
+    # Total row
+    if len(total_qty_by_unit) == 1:
+        u_only, q_sum = next(iter(total_qty_by_unit.items()))
+        total_qty_disp = f"{q_sum:g} {_esc(u_only)}"
+    else:
+        total_qty_disp = f"{sum(total_qty_by_unit.values()):g}"
+    total_row_idx = len(item_rows)
+    item_rows.append([
+        "", Paragraph("Total", p_right), "", "",
+        Paragraph(f"<b>{total_qty_disp}</b>", p_center_bold),
+        "", "", "",
+        Paragraph(f"<b>₹ {format_inr(invoice_data.get('total_amount', 0.0))}</b>", p_right_bold),
+    ])
+
+    row_heights = [None] * len(item_rows)
+    row_heights[spacer_row_idx] = spacer_h
+
+    items_tbl = Table(item_rows, colWidths=col_w, rowHeights=row_heights)
+    items_style = [
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('VALIGN', (0, 0), (-1, 0), 'MIDDLE'),
+        ('VALIGN', (0, total_row_idx), (-1, total_row_idx), 'MIDDLE'),
+        ('BOX', (0, 0), (-1, -1), 0.7, colors.black),
+        ('LINEBEFORE', (1, 0), (-1, -1), 0.5, colors.black),
+        ('LINEBELOW', (0, 0), (-1, 0), 0.5, colors.black),
+        ('LINEABOVE', (8, subtotal_row_idx), (8, subtotal_row_idx), 0.5, colors.black),
+        ('LINEABOVE', (0, total_row_idx), (-1, total_row_idx), 0.5, colors.black),
+        ('LEFTPADDING', (0, 0), (-1, -1), 3),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 3),
+        ('TOPPADDING', (0, 0), (-1, -1), 2),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+    ]
+    items_tbl.setStyle(TableStyle(items_style))
+    elements.append(items_tbl)
+
+    # 4. Amount Chargeable (in words)
+    amt_words = amount_to_words_inr(invoice_data.get('total_amount', 0.0))
+    words_tbl = Table([
+        [Paragraph(f"<font size=7.2>Amount Chargeable (in words)</font><br/><b>{_esc(amt_words)}</b>", p_normal),
+         Paragraph("<i>E. &amp; O.E</i>", p_copy)]
+    ], colWidths=[467, 80])
+    words_tbl.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('LINEBEFORE', (0, 0), (0, -1), 0.7, colors.black),
+        ('LINEAFTER', (-1, 0), (-1, -1), 0.7, colors.black),
+        ('LINEBELOW', (0, -1), (-1, -1), 0.5, colors.black),
+        ('LEFTPADDING', (0, 0), (-1, -1), 4),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+        ('TOPPADDING', (0, 0), (-1, -1), 2),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+    ]))
+    elements.append(words_tbl)
+
+    # 5. HSN/SAC Summary Table (when GST enabled)
+    if is_gst:
+        hsn_groups = {}
+        for item in items:
+            hsn_key = (item.get('hsn_code') or '-').strip() or '-'
+            g_rate = float(item.get('gst_rate', 0.0) or 0.0)
+            t_val = float(item.get('taxable_value') if item.get('taxable_value') is not None else 0.0)
+            t_amt = round(t_val * (g_rate / 100.0), 2)
+            grp = hsn_groups.setdefault((hsn_key, g_rate), {"taxable": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total": 0.0})
+            grp["taxable"] += t_val
+            grp["total"] += t_amt
+            if gst_type == "IGST":
+                grp["igst"] += t_amt
+            else:
+                half = round(t_amt / 2.0, 2)
+                grp["cgst"] += half
+                grp["sgst"] += round(t_amt - half, 2)
+
+        if gst_type == "IGST":
+            hsn_cols = [155, 110, 56, 106, 120]
+            hsn_rows = [
+                [Paragraph("HSN/SAC", p_center), Paragraph("Taxable<br/>Value", p_center),
+                 Paragraph("Integrated Tax", p_center), "", Paragraph("Total<br/>Tax Amount", p_center)],
+                ["", "", Paragraph("Rate", p_center), Paragraph("Amount", p_center), ""],
+            ]
+            tot_taxable = tot_igst = tot_tax = 0.0
+            for (hsn_k, g_r), grp in hsn_groups.items():
+                tot_taxable += grp["taxable"]
+                tot_igst += grp["igst"]
+                tot_tax += grp["total"]
+                hsn_rows.append([
+                    Paragraph(_esc(hsn_k), p_normal),
+                    Paragraph(format_inr(grp["taxable"]), p_right),
+                    Paragraph(f"{g_r:g}%", p_right),
+                    Paragraph(format_inr(grp["igst"]), p_right),
+                    Paragraph(format_inr(grp["total"]), p_right),
+                ])
+            hsn_rows.append([
+                Paragraph("<b>Total</b>", p_right_bold),
+                Paragraph(f"<b>{format_inr(tot_taxable)}</b>", p_right_bold),
+                "",
+                Paragraph(f"<b>{format_inr(tot_igst)}</b>", p_right_bold),
+                Paragraph(f"<b>{format_inr(tot_tax)}</b>", p_right_bold),
+            ])
+            hsn_tbl = Table(hsn_rows, colWidths=hsn_cols)
+            hsn_tbl.setStyle(TableStyle([
+                ('SPAN', (0, 0), (0, 1)), ('SPAN', (1, 0), (1, 1)),
+                ('SPAN', (2, 0), (3, 0)), ('SPAN', (4, 0), (4, 1)),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('BOX', (0, 0), (-1, -1), 0.7, colors.black),
+                ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.black),
+                ('LEFTPADDING', (0, 0), (-1, -1), 3), ('RIGHTPADDING', (0, 0), (-1, -1), 3),
+                ('TOPPADDING', (0, 0), (-1, -1), 2), ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+            ]))
+        else:
+            hsn_cols = [145, 72, 42, 74, 42, 74, 98]
+            hsn_rows = [
+                [Paragraph("HSN/SAC", p_center), Paragraph("Taxable<br/>Value", p_center),
+                 Paragraph("Central Tax", p_center), "", Paragraph("State Tax", p_center), "",
+                 Paragraph("Total<br/>Tax Amount", p_center)],
+                ["", "", Paragraph("Rate", p_center), Paragraph("Amount", p_center),
+                 Paragraph("Rate", p_center), Paragraph("Amount", p_center), ""],
+            ]
+            tot_taxable = tot_cgst = tot_sgst = tot_tax = 0.0
+            for (hsn_k, g_r), grp in hsn_groups.items():
+                tot_taxable += grp["taxable"]
+                tot_cgst += grp["cgst"]
+                tot_sgst += grp["sgst"]
+                tot_tax += grp["total"]
+                half_r = g_r / 2.0
+                hsn_rows.append([
+                    Paragraph(_esc(hsn_k), p_normal),
+                    Paragraph(format_inr(grp["taxable"]), p_right),
+                    Paragraph(f"{half_r:g}%", p_right),
+                    Paragraph(format_inr(grp["cgst"]), p_right),
+                    Paragraph(f"{half_r:g}%", p_right),
+                    Paragraph(format_inr(grp["sgst"]), p_right),
+                    Paragraph(format_inr(grp["total"]), p_right),
+                ])
+            hsn_rows.append([
+                Paragraph("<b>Total</b>", p_right_bold),
+                Paragraph(f"<b>{format_inr(tot_taxable)}</b>", p_right_bold),
+                "",
+                Paragraph(f"<b>{format_inr(tot_cgst)}</b>", p_right_bold),
+                "",
+                Paragraph(f"<b>{format_inr(tot_sgst)}</b>", p_right_bold),
+                Paragraph(f"<b>{format_inr(tot_tax)}</b>", p_right_bold),
+            ])
+            hsn_tbl = Table(hsn_rows, colWidths=hsn_cols)
+            hsn_tbl.setStyle(TableStyle([
+                ('SPAN', (0, 0), (0, 1)), ('SPAN', (1, 0), (1, 1)),
+                ('SPAN', (2, 0), (3, 0)), ('SPAN', (4, 0), (5, 0)), ('SPAN', (6, 0), (6, 1)),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('BOX', (0, 0), (-1, -1), 0.7, colors.black),
+                ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.black),
+                ('LEFTPADDING', (0, 0), (-1, -1), 3), ('RIGHTPADDING', (0, 0), (-1, -1), 3),
+                ('TOPPADDING', (0, 0), (-1, -1), 2), ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+            ]))
+        elements.append(hsn_tbl)
+
+    # 6. Footer Box: Tax in Words + Declaration + Bank Details + Signatures
+    tax_words = amount_to_words_inr(invoice_data.get('total_gst', 0.0))
+    decl_text = (invoice_data.get('shop_declaration') or '').strip() or (
+        "We declare that this invoice shows the actual price of the goods described "
+        "and that all particulars are true and correct. All items warranty by direct company service center."
+    )
+    b_holder = invoice_data.get('bank_holder') or '-'
+    b_name = invoice_data.get('bank_name') or '-'
+    b_acc = invoice_data.get('bank_account') or '-'
+    b_ifsc = invoice_data.get('bank_ifsc') or '-'
+
+    bank_html = (
+        "Company's Bank Details<br/>"
+        f"A/c Holder's Name : <b>{_esc(b_holder)}</b><br/>"
+        f"Bank Name : <b>{_esc(b_name)}</b><br/>"
+        f"A/c No. : <b>{_esc(b_acc)}</b><br/>"
+        f"Branch &amp; IFS Code : <b>{_esc(b_ifsc)}</b>"
+    )
+    decl_html = f"<u>Declaration</u><br/><font size=6.8>{_esc(decl_text)}</font>"
+    sig_right_html = f"<b>for M/s. {_esc(shop_name)}</b><br/><br/><br/>Authorised Signatory"
+
+    footer_rows = []
+    if is_gst:
+        footer_rows.append([
+            Paragraph(f"<font size=7.2>Tax Amount (in words) :</font> <b>{_esc(tax_words)}</b>", p_normal),
+            ""
+        ])
+    footer_rows.append([Paragraph(decl_html, p_small), Paragraph(bank_html, p_small)])
+    footer_rows.append([
+        Paragraph("Customer's Seal and Signature", p_small),
+        Paragraph(sig_right_html, ParagraphStyle('SigRight', parent=p_small, alignment=2))
+    ])
+
+    footer_tbl = Table(footer_rows, colWidths=[270, 277])
+    sig_row_idx = len(footer_rows) - 1
+    decl_row_idx = sig_row_idx - 1
+    footer_style = [
+        ('BOX', (0, 0), (-1, -1), 0.7, colors.black),
+        ('LINEABOVE', (1, sig_row_idx), (1, sig_row_idx), 0.5, colors.black),
+        ('LINEBEFORE', (1, sig_row_idx), (1, sig_row_idx), 0.5, colors.black),
+        ('VALIGN', (0, decl_row_idx), (0, decl_row_idx), 'BOTTOM'),
+        ('VALIGN', (1, decl_row_idx), (1, decl_row_idx), 'TOP'),
+        ('VALIGN', (0, sig_row_idx), (-1, sig_row_idx), 'TOP'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 4),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+        ('TOPPADDING', (0, 0), (-1, -1), 3),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+    ]
+    if is_gst:
+        footer_style.append(('SPAN', (0, 0), (1, 0)))
+    footer_tbl.setStyle(TableStyle(footer_style))
+    elements.append(footer_tbl)
+    elements.append(Spacer(1, 4))
+
+    # 7. Jurisdiction & Computer Generated Footer
+    juris = (invoice_data.get('shop_jurisdiction') or '').strip()
+    if juris:
+        elements.append(Paragraph(f"SUBJECT TO {_esc(juris.upper())} JURISDICTION", p_footer_center))
+    elements.append(Paragraph("This is a Computer Generated Invoice", p_footer_center))
+    return elements
+
+
 def generate_sales_pdf(invoice_data, file_path):
     """
-    Generates a professional PDF invoice.
-    invoice_data keys:
-      - shop_name, shop_contact, shop_address, shop_gst
-      - invoice_number, date
-      - customer_name, customer_mobile, customer_address, customer_gst
-      - items: list of dicts {"name", "qty", "rate", "discount", "total"}
-      - total_amount, paid_amount, balance
+    Generates a 2-page Tally-style Tax Invoice PDF:
+      Page 1: (ORIGINAL FOR RECIPIENT)
+      Page 2: (DUPLICATE FOR TRANSPORTER)
     """
     doc = SimpleDocTemplate(
         file_path,
-        pagesize=letter,
-        leftMargin=36,
-        rightMargin=36,
-        topMargin=36,
-        bottomMargin=36
-    )
-    
-    styles = getSampleStyleSheet()
-    
-    # Custom Styles
-    style_shop_name = ParagraphStyle(
-        'ShopName',
-        parent=styles['Heading1'],
-        fontName=FONT_BOLD,
-        fontSize=20,
-        leading=24,
-        textColor=colors.HexColor('#6366f1')
-    )
-    
-    style_header_label = ParagraphStyle(
-        'HeaderLabel',
-        fontName=FONT_REGULAR,
-        fontSize=9,
-        leading=12,
-        textColor=colors.HexColor('#64748b')
-    )
-    
-    style_header_val = ParagraphStyle(
-        'HeaderVal',
-        fontName=FONT_BOLD,
-        fontSize=10,
-        leading=13,
-        textColor=colors.HexColor('#1e293b')
-    )
-
-    style_title = ParagraphStyle(
-        'InvoiceTitle',
-        fontName=FONT_BOLD,
-        fontSize=24,
-        leading=28,
-        textColor=colors.HexColor('#1e293b'),
-        alignment=2 # Right aligned
-    )
-
-    style_sub = ParagraphStyle(
-        'Subtext',
-        fontName=FONT_REGULAR,
-        fontSize=9,
-        leading=12,
-        textColor=colors.HexColor('#475569')
-    )
-    
-    style_bold = ParagraphStyle(
-        'BoldText',
-        fontName=FONT_BOLD,
-        fontSize=9,
-        leading=12,
-        textColor=colors.HexColor('#1e293b')
+        pagesize=A4,
+        leftMargin=24,
+        rightMargin=24,
+        topMargin=18,
+        bottomMargin=18
     )
 
     story = []
-
-    # 1. Header Grid (Shop Details Left, Invoice Title & Info Right)
-    left_info = []
-    if invoice_data.get('shop_logo') and os.path.exists(invoice_data['shop_logo']):
-        try:
-            left_info.append(RLImage(invoice_data['shop_logo'], width=48, height=48))
-            left_info.append(Spacer(1, 4))
-        except Exception:
-            pass
-    left_info.extend([
-        Paragraph(invoice_data['shop_name'], style_shop_name),
-        Paragraph(invoice_data['shop_address'], style_sub),
-        Paragraph(f"Contact: {invoice_data['shop_contact']}", style_sub),
-        Paragraph(f"GSTIN: {invoice_data['shop_gst']}", style_sub)
-    ])
-    
-    right_info = [
-        Paragraph("TAX INVOICE", style_title),
-        Spacer(1, 10),
-        Paragraph(f"Invoice No: <b>{invoice_data['invoice_number']}</b>", style_bold),
-        Paragraph(f"Date: {invoice_data['date']}", style_sub)
-    ]
-    
-    header_table_data = [
-        [left_info, right_info]
-    ]
-    
-    # Page width is 612 - 72 = 540
-    header_table = Table(header_table_data, colWidths=[300, 240])
-    header_table.setStyle(TableStyle([
-        ('VALIGN', (0,0), (-1,-1), 'TOP'),
-        ('LEFTPADDING', (0,0), (-1,-1), 0),
-        ('RIGHTPADDING', (0,0), (-1,-1), 0),
-    ]))
-    
-    story.append(header_table)
-    story.append(Spacer(1, 20))
-
-    # 2. Billing details (Bill To)
-    bill_to_data = [
-        [
-            Paragraph("<b>BILL TO:</b>", style_bold), 
-            Paragraph("", style_sub)
-        ],
-        [
-            Paragraph(invoice_data['customer_name'], style_bold),
-            Paragraph(f"Mobile: {invoice_data['customer_mobile']}", style_sub)
-        ],
-        [
-            Paragraph(invoice_data['customer_address'] or "N/A", style_sub),
-            Paragraph(f"Customer GST: {invoice_data.get('customer_gst') or '-'}", style_sub)
-        ]
-    ]
-    bill_to_table = Table(bill_to_data, colWidths=[270, 270])
-    bill_to_table.setStyle(TableStyle([
-        ('VALIGN', (0,0), (-1,-1), 'TOP'),
-        ('LINEBELOW', (0,-1), (-1,-1), 1, colors.HexColor('#cbd5e1')),
-        ('LEFTPADDING', (0,0), (-1,-1), 0),
-        ('BOTTOMPADDING', (0,0), (-1,-1), 5),
-    ]))
-    
-    story.append(bill_to_table)
-    story.append(Spacer(1, 20))
-
-    # 3. Items Table
-    item_header_style = ParagraphStyle(
-        'ItemHeader',
-        fontName=FONT_BOLD,
-        fontSize=10,
-        textColor=colors.white
-    )
-    
-    is_gst = bool(invoice_data.get('gst_enabled'))
-    if is_gst:
-        # Table Widths: Item Name (200), Qty (40), Rate (75), GST % (55), Tax (80), Total (90) = 540
-        table_data = [
-            [
-                Paragraph("Item Description", item_header_style),
-                Paragraph("Qty", item_header_style),
-                Paragraph("Rate (Rs.)", item_header_style),
-                Paragraph("GST %", item_header_style),
-                Paragraph("Tax (Rs.)", item_header_style),
-                Paragraph("Total (Rs.)", item_header_style)
-            ]
-        ]
-        for item in invoice_data['items']:
-            g_rate = float(item.get('gst_rate', 0.0) or 0.0)
-            t_amt = float(item.get('tax_amount', 0.0) or 0.0)
-            table_data.append([
-                Paragraph(item['name'], style_sub),
-                Paragraph(str(item['qty']), style_sub),
-                Paragraph(f"{format_inr(item['rate'])}", style_sub),
-                Paragraph(f"{g_rate:.0f}%", style_sub),
-                Paragraph(f"{format_inr(t_amt)}", style_sub),
-                Paragraph(f"{format_inr(item['total'])}", style_bold)
-            ])
-        items_table = Table(table_data, colWidths=[200, 40, 75, 55, 80, 90])
-    else:
-        # Table Widths: Item Name (240), Qty (40), Rate (90), Discount (80), Total (90) = 540
-        table_data = [
-            [
-                Paragraph("Item Description", item_header_style),
-                Paragraph("Qty", item_header_style),
-                Paragraph("Rate (Rs.)", item_header_style),
-                Paragraph("Discount (Rs.)", item_header_style),
-                Paragraph("Total (Rs.)", item_header_style)
-            ]
-        ]
-        for item in invoice_data['items']:
-            table_data.append([
-                Paragraph(item['name'], style_sub),
-                Paragraph(str(item['qty']), style_sub),
-                Paragraph(f"{format_inr(item['rate'])}", style_sub),
-                Paragraph(f"{format_inr(item.get('discount', 0.0))}", style_sub),
-                Paragraph(f"{format_inr(item['total'])}", style_bold)
-            ])
-        items_table = Table(table_data, colWidths=[240, 40, 90, 80, 90])
-
-    items_table.setStyle(TableStyle([
-        ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1e1b4b')),
-        ('ALIGN', (0,0), (-1,-1), 'LEFT'),
-        ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-        ('TOPPADDING', (0,0), (-1,-1), 8),
-        ('BOTTOMPADDING', (0,0), (-1,-1), 8),
-        ('LINEBELOW', (0,1), (-1,-1), 0.5, colors.HexColor('#e2e8f0')),
-    ]))
-    story.append(items_table)
-    story.append(Spacer(1, 15))
-
-    # 3b. Payment History Installments block
-    if invoice_data.get('payments'):
-        story.append(Paragraph("<b>Payment Installments Received:</b>", style_bold))
-        story.append(Spacer(1, 4))
-        pay_table_data = [[
-            Paragraph("<b>Date</b>", style_bold),
-            Paragraph("<b>Payment Mode</b>", style_bold),
-            Paragraph("<b>Amount (Rs.)</b>", style_bold),
-            Paragraph("<b>Remarks</b>", style_bold)
-        ]]
-        for p in invoice_data['payments']:
-            pay_table_data.append([
-                Paragraph(p['date'], style_sub),
-                Paragraph(p['mode'], style_sub),
-                Paragraph(f"{format_inr(p['amount'])}", style_bold),
-                Paragraph(p['remarks'], style_sub)
-            ])
-        p_table = Table(pay_table_data, colWidths=[100, 100, 100, 240])
-        p_table.setStyle(TableStyle([
-            ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#f1f5f9')),
-            ('ALIGN', (0,0), (-1,-1), 'LEFT'),
-            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-            ('TOPPADDING', (0,0), (-1,-1), 4),
-            ('BOTTOMPADDING', (0,0), (-1,-1), 4),
-            ('LINEBELOW', (0,0), (-1,-1), 0.5, colors.HexColor('#e2e8f0')),
-        ]))
-        story.append(p_table)
-        story.append(Spacer(1, 12))
-
-    # 4. Summary / Totals block
-    summary_data = []
-    if invoice_data.get('gst_enabled'):
-        summary_data.append([Paragraph("", style_sub), Paragraph("Taxable Amount:", style_bold), Paragraph(f"Rs. {format_inr(invoice_data.get('taxable_amount', 0.0))}", style_bold)])
-        if invoice_data.get('total_cgst', 0.0) > 0:
-            summary_data.append([Paragraph("", style_sub), Paragraph("CGST:", style_bold), Paragraph(f"Rs. {format_inr(invoice_data.get('total_cgst', 0.0))}", style_bold)])
-        if invoice_data.get('total_sgst', 0.0) > 0:
-            summary_data.append([Paragraph("", style_sub), Paragraph("SGST:", style_bold), Paragraph(f"Rs. {format_inr(invoice_data.get('total_sgst', 0.0))}", style_bold)])
-        if invoice_data.get('total_igst', 0.0) > 0:
-            summary_data.append([Paragraph("", style_sub), Paragraph("IGST:", style_bold), Paragraph(f"Rs. {format_inr(invoice_data.get('total_igst', 0.0))}", style_bold)])
-        summary_data.append([Paragraph("", style_sub), Paragraph("Total GST:", style_bold), Paragraph(f"Rs. {format_inr(invoice_data.get('total_gst', 0.0))}", style_bold)])
-        
-    summary_data.extend([
-        [Paragraph("", style_sub), Paragraph("Grand Total:", style_bold), Paragraph(f"Rs. {format_inr(invoice_data['total_amount'])}", style_bold)],
-        [Paragraph("", style_sub), Paragraph("Amount Paid:", style_bold), Paragraph(f"Rs. {format_inr(invoice_data['paid_amount'])}", style_bold)],
-        [Paragraph("", style_sub), Paragraph("Balance Outstanding:", style_bold), Paragraph(f"Rs. {format_inr(invoice_data['balance'])}", style_bold)]
-    ])
-    
-    summary_table = Table(summary_data, colWidths=[300, 140, 100])
-    summary_table.setStyle(TableStyle([
-        ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-        ('ALIGN', (1,0), (-1,-1), 'RIGHT'),
-        ('LINEBELOW', (1,-1), (-1,-1), 1.5, colors.HexColor('#6366f1')),
-        ('TOPPADDING', (0,0), (-1,-1), 5),
-        ('BOTTOMPADDING', (0,0), (-1,-1), 5),
-    ]))
-    story.append(summary_table)
-    story.append(Spacer(1, 40))
-
-    # 5. Footer & Sign-off
-    footer_text = "<b>Terms & Conditions:</b><br/>1. Goods once sold will not be taken back.<br/>2. Standard product warranty is backed by the respective manufacturer.<br/>3. Please bring this invoice for any service/warranty claims."
-    story.append(Paragraph(footer_text, style_sub))
-    story.append(Spacer(1, 20))
-    story.append(Paragraph("<font size=10 color='#6366f1'><b>Thank you for your business! Visit again.</b></font>", ParagraphStyle('CenterText', parent=style_sub, alignment=1)))
-
+    story.extend(_build_sales_invoice_copy(invoice_data, "(ORIGINAL FOR RECIPIENT)"))
+    story.append(PageBreak())
+    story.extend(_build_sales_invoice_copy(invoice_data, "(DUPLICATE FOR TRANSPORTER)"))
     doc.build(story)
 
 
