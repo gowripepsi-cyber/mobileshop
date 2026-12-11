@@ -254,6 +254,7 @@ class SalesMaster(Base):
     balance_receivable = Column(Float, default=0.0)
     gst_enabled = Column(Boolean, default=False)
     gst_type = Column(String, default="CGST+SGST")
+    tax_mode = Column(String, default="inclusive")
     taxable_amount = Column(Float, default=0.0)
     total_cgst = Column(Float, default=0.0)
     total_sgst = Column(Float, default=0.0)

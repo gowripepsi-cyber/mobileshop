@@ -10,9 +10,10 @@ from PySide6.QtGui import QStandardItemModel, QStandardItem
 from utils.formatters import (
     format_inr,
     get_state_from_gstin,
+    calculate_gst_line,
     calculate_gst_inclusive_line,
     round_invoice_total,
-    effective_inclusive_sales_rate,
+    effective_sale_tax_mode,
 )
 from database import Session, Setting, get_godown_stock, adjust_godown_stock, get_default_godown, get_shop_stock, get_location_stock
 from models import Customer, Product, BankAccount, SalesMaster, SalesItem, CashTransaction, BankTransaction, Category, Godown
@@ -95,6 +96,30 @@ class SalesView(QWidget):
         title_lbl.setStyleSheet("font-size: 14.5px; font-weight: bold; color: #0f172a;")
         top_title_row.addWidget(title_lbl)
         top_title_row.addStretch()
+        self.tax_mode_label = QLabel("Tax Method:")
+        self.tax_mode_label.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #475569;")
+        self.tax_mode_combo = QComboBox()
+        self.tax_mode_combo.addItem("Inclusive (Rate = Amt + Tax)", "inclusive")
+        self.tax_mode_combo.addItem("Exclusive (Rate + Tax)", "exclusive")
+        self.tax_mode_combo.setStyleSheet("QComboBox { min-height: 26px; max-height: 26px; padding: 2px 8px; font-size: 11.5px; }")
+        self.tax_mode_combo.setMinimumWidth(195)
+        self.tax_mode_combo.view().setMinimumWidth(215)
+        self.tax_mode_combo.currentIndexChanged.connect(self.on_tax_mode_changed)
+        top_title_row.addWidget(self.tax_mode_label)
+        top_title_row.addWidget(self.tax_mode_combo)
+        top_title_row.addSpacing(8)
+        pdf_copies_lbl = QLabel("Print Copy:")
+        pdf_copies_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #475569;")
+        self.pdf_copies_combo = QComboBox()
+        self.pdf_copies_combo.addItem("Original & Duplicate", "both")
+        self.pdf_copies_combo.addItem("Original Only", "original")
+        self.pdf_copies_combo.setStyleSheet("QComboBox { min-height: 26px; max-height: 26px; padding: 2px 8px; font-size: 11.5px; }")
+        self.pdf_copies_combo.setMinimumWidth(155)
+        self.pdf_copies_combo.view().setMinimumWidth(175)
+        self.pdf_copies_combo.currentIndexChanged.connect(self.on_pdf_copies_changed)
+        top_title_row.addWidget(pdf_copies_lbl)
+        top_title_row.addWidget(self.pdf_copies_combo)
+        top_title_row.addSpacing(8)
         self.dispatch_toggle_btn = QPushButton("▸ Dispatch / Order Details")
         self.dispatch_toggle_btn.setProperty("class", "btn-secondary")
         self.dispatch_toggle_btn.setCheckable(True)
@@ -846,11 +871,27 @@ class SalesView(QWidget):
             self.customer_combo.blockSignals(False)
             self.bank_combo.blockSignals(False)
 
-            # Load global GST setting
+            # Load global GST setting and preferred tax calculation mode
             self.gst_globally_enabled = False
             gst_setting = session.query(Setting).filter_by(key='enable_gst').first()
             if gst_setting and gst_setting.value == 'true':
                 self.gst_globally_enabled = True
+            if not self.editing_sales_id and hasattr(self, 'tax_mode_combo'):
+                tm_setting = session.query(Setting).filter_by(key='sales_tax_mode').first()
+                pref_mode = tm_setting.value if (tm_setting and tm_setting.value in ('inclusive', 'exclusive')) else 'inclusive'
+                self.tax_mode_combo.blockSignals(True)
+                tm_idx = self.tax_mode_combo.findData(pref_mode)
+                if tm_idx >= 0:
+                    self.tax_mode_combo.setCurrentIndex(tm_idx)
+                self.tax_mode_combo.blockSignals(False)
+            if hasattr(self, 'pdf_copies_combo'):
+                pc_setting = session.query(Setting).filter_by(key='sales_pdf_copies').first()
+                pref_copies = pc_setting.value if (pc_setting and pc_setting.value in ('both', 'original')) else 'both'
+                self.pdf_copies_combo.blockSignals(True)
+                pc_idx = self.pdf_copies_combo.findData(pref_copies)
+                if pc_idx >= 0:
+                    self.pdf_copies_combo.setCurrentIndex(pc_idx)
+                self.pdf_copies_combo.blockSignals(False)
             self.apply_gst_visibility()
 
             self.filter_products_by_category()
@@ -1020,6 +1061,39 @@ class SalesView(QWidget):
             mode = self.pay_mode_combo.currentText()
         self.bank_combo.setEnabled(mode == "Bank")
 
+    def _save_setting(self, key, value):
+        session = Session()
+        try:
+            row = session.query(Setting).filter_by(key=key).first()
+            if not row:
+                session.add(Setting(key=key, value=value))
+            else:
+                row.value = value
+            session.commit()
+        except Exception as e:
+            session.rollback()
+            print(f"Error saving setting '{key}': {e}")
+        finally:
+            session.close()
+
+    def current_tax_mode(self):
+        if hasattr(self, 'tax_mode_combo'):
+            return self.tax_mode_combo.currentData() or "inclusive"
+        return "inclusive"
+
+    def current_pdf_copies(self):
+        if hasattr(self, 'pdf_copies_combo'):
+            return self.pdf_copies_combo.currentData() or "both"
+        return "both"
+
+    def on_pdf_copies_changed(self):
+        self._save_setting('sales_pdf_copies', self.current_pdf_copies())
+
+    def on_tax_mode_changed(self):
+        if not getattr(self, 'editing_sales_id', None):
+            self._save_setting('sales_tax_mode', self.current_tax_mode())
+        self.apply_gst_visibility()
+
     def on_gst_checkbox_changed(self):
         self.apply_gst_visibility()
 
@@ -1032,24 +1106,33 @@ class SalesView(QWidget):
             self.gst_top_container.setVisible(globally_enabled)
         
         gst_active = globally_enabled and self.gst_enabled_checkbox.isChecked()
+        tax_mode = self.current_tax_mode()
         
+        if hasattr(self, 'tax_mode_label'):
+            self.tax_mode_label.setVisible(gst_active)
+        if hasattr(self, 'tax_mode_combo'):
+            self.tax_mode_combo.setVisible(gst_active)
         if hasattr(self, 'gst_type_combo'):
             self.gst_type_combo.setVisible(gst_active)
         self.gst_rate_combo.setVisible(gst_active)
         if hasattr(self, 'gst_item_container'):
             self.gst_item_container.setVisible(gst_active)
         if hasattr(self, 'rate_field_lbl'):
-            self.rate_field_lbl.setText("Rate (₹) - GST Incl." if gst_active else "Rate (₹)")
+            if gst_active:
+                self.rate_field_lbl.setText("Rate (₹) - GST Excl." if tax_mode == "exclusive" else "Rate (₹) - GST Incl.")
+            else:
+                self.rate_field_lbl.setText("Rate (₹)")
         
         self.setup_table_columns(gst_active)
         self.update_table()
 
     def setup_table_columns(self, gst_active):
         if gst_active:
+            rate_hdr = "Rate (₹)\n(GST Exclusive)" if self.current_tax_mode() == "exclusive" else "Rate (₹)\n(GST Inclusive)"
             self.table.setColumnCount(10)
             self.table.setHorizontalHeaderLabels([
                 "Serial No.", "Product Name", "Quantity", "Unit",
-                "Rate (₹)\n(GST Inclusive)", "Taxable Value (₹)", "GST %",
+                rate_hdr, "Taxable Value (₹)", "GST %",
                 "Tax Amount (₹)", "Total (₹)", "Action"
             ])
             header = self.table.horizontalHeader()
@@ -1110,13 +1193,14 @@ class SalesView(QWidget):
 
         gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
         gst_type = self.gst_type_combo.currentText() if hasattr(self, 'gst_type_combo') else "CGST+SGST"
+        tax_mode = self.current_tax_mode()
         if gst_active:
             gst_rate_text = self.gst_rate_combo.currentText().replace("%", "")
             gst_rate = float(gst_rate_text)
         else:
             gst_rate = 0.0
 
-        calc = calculate_gst_inclusive_line(rate, qty, gst_rate, gst_type, gst_active, disc)
+        calc = calculate_gst_line(rate, qty, gst_rate, gst_type, gst_active, disc, tax_mode=tax_mode)
         taxable_value = calc["taxable_value"]
         tax_amount = calc["tax_amount"]
 
@@ -1179,7 +1263,7 @@ class SalesView(QWidget):
                 item["rate"] = rate  
                 item["discount"] = combined_disc
                 item["hsn_code"] = hsn_code
-                combined_calc = calculate_gst_inclusive_line(rate, combined_qty, gst_rate, gst_type, gst_active, combined_disc)
+                combined_calc = calculate_gst_line(rate, combined_qty, gst_rate, gst_type, gst_active, combined_disc, tax_mode=tax_mode)
                 item["taxable_value"] = combined_calc["taxable_value"]
                 item["tax_amount"] = combined_calc["tax_amount"]
                 self.update_table()
@@ -1231,6 +1315,7 @@ class SalesView(QWidget):
     def update_table(self):
         gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
         gst_type = self.gst_type_combo.currentText() if hasattr(self, 'gst_type_combo') else "CGST+SGST"
+        tax_mode = self.current_tax_mode()
         self.table.setRowCount(len(self.invoice_items))
         for i, item in enumerate(self.invoice_items):
             self.table.setItem(i, 0, QTableWidgetItem(item.get("serial_no") or item.get("product_code", "-")))
@@ -1240,13 +1325,14 @@ class SalesView(QWidget):
             self.table.setItem(i, 4, QTableWidgetItem(f"{item['rate']:.2f}"))
 
             gst_rate = item.get("gst_rate", 0.0) if gst_active else 0.0
-            calc = calculate_gst_inclusive_line(
-                inclusive_rate=item["rate"],
+            calc = calculate_gst_line(
+                rate=item["rate"],
                 qty=item["qty"],
                 gst_rate=gst_rate,
                 gst_type=gst_type,
                 gst_enabled=gst_active,
                 discount=item.get("discount", 0.0),
+                tax_mode=tax_mode,
             )
 
             # Delete button helper
@@ -1276,6 +1362,7 @@ class SalesView(QWidget):
     def _compute_totals(self):
         gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
         gst_type = self.gst_type_combo.currentText() if hasattr(self, 'gst_type_combo') else "CGST+SGST"
+        tax_mode = self.current_tax_mode()
         taxable_amount = 0.0
         total_cgst = 0.0
         total_sgst = 0.0
@@ -1284,13 +1371,14 @@ class SalesView(QWidget):
         raw_total = 0.0
 
         for item in self.invoice_items:
-            calc = calculate_gst_inclusive_line(
-                inclusive_rate=item["rate"],
+            calc = calculate_gst_line(
+                rate=item["rate"],
                 qty=item["qty"],
                 gst_rate=item.get("gst_rate", 0.0),
                 gst_type=gst_type,
                 gst_enabled=gst_active,
                 discount=item.get("discount", 0.0),
+                tax_mode=tax_mode,
             )
             taxable_amount += calc["taxable_value"]
             total_cgst += calc["cgst_amount"]
@@ -1446,6 +1534,7 @@ class SalesView(QWidget):
             "total_sgst": float(getattr(sale, 'total_sgst', 0.0) or 0.0),
             "total_igst": float(getattr(sale, 'total_igst', 0.0) or 0.0),
             "total_gst": float(getattr(sale, 'total_gst', 0.0) or 0.0),
+            "pdf_copies": self.current_pdf_copies(),
         }
 
     def save_sales_invoice(self):
@@ -1460,6 +1549,7 @@ class SalesView(QWidget):
             return
 
         gst_active, gst_type, taxable_amount, total_cgst, total_sgst, total_igst, total_gst, round_off, total = self._compute_totals()
+        tax_mode = self.current_tax_mode()
 
         paid = self.paid_input.value()
         if paid > total + 0.001:
@@ -1559,6 +1649,7 @@ class SalesView(QWidget):
                 sale.balance_receivable = balance
                 sale.gst_enabled = gst_active
                 sale.gst_type = gst_type
+                sale.tax_mode = tax_mode
                 sale.taxable_amount = taxable_amount
                 sale.total_cgst = total_cgst
                 sale.total_sgst = total_sgst
@@ -1609,6 +1700,7 @@ class SalesView(QWidget):
                     balance_receivable=balance,
                     gst_enabled=gst_active,
                     gst_type=gst_type,
+                    tax_mode=tax_mode,
                     taxable_amount=taxable_amount,
                     total_cgst=total_cgst,
                     total_sgst=total_sgst,
@@ -1624,13 +1716,14 @@ class SalesView(QWidget):
             pdf_items = []
             for item in self.invoice_items:
                 g_rate = item.get("gst_rate", 0.0) if gst_active else 0.0
-                calc = calculate_gst_inclusive_line(
-                    inclusive_rate=item["rate"],
+                calc = calculate_gst_line(
+                    rate=item["rate"],
                     qty=item["qty"],
                     gst_rate=g_rate,
                     gst_type=gst_type,
                     gst_enabled=gst_active,
                     discount=item.get("discount", 0.0),
+                    tax_mode=tax_mode,
                 )
                 taxable_val = calc["taxable_value"]
                 tax_amt = calc["tax_amount"]
@@ -1683,7 +1776,7 @@ class SalesView(QWidget):
                     "unit": unit_name,
                     "qty": f"{item['qty']:g} {unit_name}",
                     "rate": calc["rate_excl"],
-                    "rate_incl_tax": item["rate"],
+                    "rate_incl_tax": calc["rate_incl"],
                     "discount": item["discount"],
                     "gst_rate": g_rate,
                     "cgst_amount": cgst_amt,
@@ -1902,13 +1995,18 @@ class SalesView(QWidget):
             # Items table
             items_table = QTableWidget()
             is_gst = bool(getattr(sale, 'gst_enabled', False))
+            sale_tax_mode = effective_sale_tax_mode(sale)
+            if is_gst:
+                mode_disp = "Exclusive (Rate + Tax)" if sale_tax_mode == "exclusive" else "Inclusive (Rate = Amt + Tax)"
+                info_layout.addRow("Tax Method:", QLabel(mode_disp))
             items = session.query(SalesItem).filter_by(sales_id=sale_id).all()
             header = items_table.horizontalHeader()
             if is_gst:
+                rate_hdr = "Rate (₹)\n(GST Excl.)" if sale_tax_mode == "exclusive" else "Rate (₹)\n(GST Incl.)"
                 items_table.setColumnCount(9)
                 items_table.setHorizontalHeaderLabels([
                     "Serial No.", "Product Name", "Qty", "Unit",
-                    "Rate (₹)\n(GST Incl.)", "Taxable Value (₹)", "GST %", "Tax Amount (₹)", "Total (₹)"
+                    rate_hdr, "Taxable Value (₹)", "GST %", "Tax Amount (₹)", "Total (₹)"
                 ])
                 header.setSectionResizeMode(QHeaderView.Interactive)
                 header.setSectionResizeMode(1, QHeaderView.Stretch)
@@ -1941,24 +2039,24 @@ class SalesView(QWidget):
                     display_name = f"{item.product.name} ({bm})" if bm else item.product.name
                 else:
                     display_name = f"Unknown Product (ID: {item.product_id})"
-                rate_incl = effective_inclusive_sales_rate(item)
+                rate_disp = float(item.rate or 0.0)
                 items_table.setItem(i, 0, QTableWidgetItem(p_code))
                 items_table.setItem(i, 1, QTableWidgetItem(display_name))
                 items_table.setItem(i, 2, QTableWidgetItem(f"{item.qty:g}"))
                 items_table.setItem(i, 3, QTableWidgetItem(getattr(item, 'unit', 'Pcs') or 'Pcs'))
-                items_table.setItem(i, 4, QTableWidgetItem(f"{rate_incl:.2f}"))
+                items_table.setItem(i, 4, QTableWidgetItem(f"{rate_disp:.2f}"))
                 if is_gst:
                     g_rate = float(getattr(item, 'gst_rate', 0.0) or 0.0)
                     tax_val = float(getattr(item, 'taxable_value', 0.0) or 0.0)
                     tax_amt = float(getattr(item, 'tax_amount', 0.0) or 0.0)
-                    line_tot = round(tax_val + tax_amt, 2) if (tax_val > 0 or tax_amt > 0) else max(0.0, (item.qty * rate_incl) - (item.discount or 0.0))
+                    line_tot = round(tax_val + tax_amt, 2) if (tax_val > 0 or tax_amt > 0) else max(0.0, (item.qty * rate_disp) - (item.discount or 0.0))
                     items_table.setItem(i, 5, QTableWidgetItem(f"{tax_val:.2f}"))
                     items_table.setItem(i, 6, QTableWidgetItem(f"{g_rate:g}%"))
                     items_table.setItem(i, 7, QTableWidgetItem(f"{tax_amt:.2f}"))
                     items_table.setItem(i, 8, QTableWidgetItem(f"{line_tot:.2f}"))
                 else:
                     items_table.setItem(i, 5, QTableWidgetItem(f"{item.discount:.2f}"))
-                    subtotal = max(0.0, (item.qty * rate_incl) - item.discount)
+                    subtotal = max(0.0, (item.qty * rate_disp) - item.discount)
                     items_table.setItem(i, 6, QTableWidgetItem(f"{subtotal:.2f}"))
                 
             dlg_layout.addWidget(items_table)
@@ -2014,6 +2112,7 @@ class SalesView(QWidget):
             pdf_items = []
             gst_active = bool(getattr(sale, 'gst_enabled', False))
             gst_type = getattr(sale, 'gst_type', 'CGST+SGST') or 'CGST+SGST'
+            sale_tax_mode = effective_sale_tax_mode(sale)
             for item in sale.items:
                 if item.product:
                     bm = getattr(item.product, 'brand_model', None) or getattr(item.product, 'brand', '') or ''
@@ -2022,14 +2121,14 @@ class SalesView(QWidget):
                     p_name = f"Unknown Product (ID: {item.product_id})"
 
                 g_rate = float(getattr(item, 'gst_rate', 0.0) or 0.0)
-                rate_incl = effective_inclusive_sales_rate(item)
-                calc = calculate_gst_inclusive_line(
-                    inclusive_rate=rate_incl,
+                calc = calculate_gst_line(
+                    rate=item.rate,
                     qty=item.qty,
                     gst_rate=g_rate,
                     gst_type=gst_type,
                     gst_enabled=gst_active,
                     discount=item.discount or 0.0,
+                    tax_mode=sale_tax_mode,
                 )
                 stored_taxable = getattr(item, 'taxable_value', None)
                 stored_tax = getattr(item, 'tax_amount', None)
@@ -2047,7 +2146,7 @@ class SalesView(QWidget):
                     "unit": unit_name,
                     "qty": f"{item.qty:g} {unit_name}",
                     "rate": calc["rate_excl"],
-                    "rate_incl_tax": rate_incl,
+                    "rate_incl_tax": calc["rate_incl"],
                     "discount": item.discount,
                     "gst_rate": g_rate,
                     "cgst_amount": float(getattr(item, 'cgst_amount', calc["cgst_amount"]) or calc["cgst_amount"]),
@@ -2207,7 +2306,14 @@ class SalesView(QWidget):
             
             # Load GST settings & dispatch fields
             is_gst = getattr(sale, 'gst_enabled', False) or False
+            sale_tax_mode = effective_sale_tax_mode(sale)
             self.gst_enabled_checkbox.setChecked(is_gst)
+            if hasattr(self, 'tax_mode_combo'):
+                self.tax_mode_combo.blockSignals(True)
+                tm_idx = self.tax_mode_combo.findData(sale_tax_mode)
+                if tm_idx >= 0:
+                    self.tax_mode_combo.setCurrentIndex(tm_idx)
+                self.tax_mode_combo.blockSignals(False)
             if hasattr(self, 'gst_type_combo'):
                 self.gst_type_combo.setCurrentText(getattr(sale, 'gst_type', 'CGST+SGST') or 'CGST+SGST')
             if hasattr(self, 'auto_round_off_check'):
@@ -2225,15 +2331,15 @@ class SalesView(QWidget):
             self.invoice_items = []
             for item in sale.items:
                 b_qty = item.base_qty if item.base_qty is not None else item.qty
-                incl_rate = effective_inclusive_sales_rate(item)
                 g_rate = float(getattr(item, 'gst_rate', 0.0) or 0.0)
-                calc = calculate_gst_inclusive_line(
-                    inclusive_rate=incl_rate,
+                calc = calculate_gst_line(
+                    rate=item.rate,
                     qty=item.qty,
                     gst_rate=g_rate,
                     gst_type=getattr(sale, 'gst_type', 'CGST+SGST') or 'CGST+SGST',
                     gst_enabled=is_gst,
                     discount=item.discount or 0.0,
+                    tax_mode=sale_tax_mode,
                 )
                 self.invoice_items.append({
                     "product_id": item.product_id,
@@ -2244,7 +2350,7 @@ class SalesView(QWidget):
                     "qty": item.qty,
                     "base_qty": b_qty,
                     "unit": getattr(item, 'unit', 'Pcs') or 'Pcs',
-                    "rate": incl_rate,
+                    "rate": float(item.rate or 0.0),
                     "discount": item.discount,
                     "gst_rate": g_rate,
                     "tax_amount": float(getattr(item, 'tax_amount', calc["tax_amount"]) or calc["tax_amount"]),

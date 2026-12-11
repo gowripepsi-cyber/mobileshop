@@ -19,20 +19,30 @@ def _q2(val) -> Decimal:
     return Decimal(str(val or 0.0)).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
 
 
-def calculate_gst_inclusive_line(inclusive_rate, qty, gst_rate=0.0, gst_type="CGST+SGST", gst_enabled=True, discount=0.0):
-    """Extract taxable value and GST components from a GST-inclusive unit rate."""
-    r_dec = Decimal(str(inclusive_rate or 0.0))
+def calculate_gst_line(rate, qty, gst_rate=0.0, gst_type="CGST+SGST", gst_enabled=True, discount=0.0, tax_mode="inclusive"):
+    """Calculate GST line breakdown for 'inclusive' (tax in rate) or 'exclusive' (add tax) mode."""
+    r_dec = Decimal(str(rate or 0.0))
     q_dec = Decimal(str(qty or 0.0))
     d_dec = Decimal(str(discount or 0.0))
     g_dec = Decimal(str(gst_rate or 0.0)) if gst_enabled else Decimal("0")
 
-    gross = _q2(max(Decimal("0.00"), (r_dec * q_dec) - d_dec))
+    base_gross = _q2(max(Decimal("0.00"), (r_dec * q_dec) - d_dec))
 
     if gst_enabled and g_dec > 0:
         divisor = Decimal("1") + (g_dec / Decimal("100"))
-        taxable = (gross / divisor).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
-        tax = (gross - taxable).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
-        rate_excl = (r_dec / divisor).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+        if tax_mode == "exclusive":
+            taxable = base_gross
+            tax = (taxable * (g_dec / Decimal("100"))).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+            line_total = (taxable + tax).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+            rate_excl = _q2(r_dec)
+            rate_incl = (r_dec * divisor).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+        else:
+            taxable = (base_gross / divisor).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+            tax = (base_gross - taxable).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+            line_total = base_gross
+            rate_excl = (r_dec / divisor).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+            rate_incl = _q2(r_dec)
+
         if gst_type == "IGST":
             igst = tax
             cgst = Decimal("0.00")
@@ -42,23 +52,34 @@ def calculate_gst_inclusive_line(inclusive_rate, qty, gst_rate=0.0, gst_type="CG
             sgst = (tax - cgst).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
             igst = Decimal("0.00")
     else:
-        taxable = gross
+        taxable = base_gross
         tax = Decimal("0.00")
         cgst = Decimal("0.00")
         sgst = Decimal("0.00")
         igst = Decimal("0.00")
+        line_total = base_gross
         rate_excl = _q2(r_dec)
+        rate_incl = _q2(r_dec)
 
     return {
-        "gross_amount": float(gross),
+        "gross_amount": float(line_total),
         "taxable_value": float(taxable),
         "tax_amount": float(tax),
         "cgst_amount": float(cgst),
         "sgst_amount": float(sgst),
         "igst_amount": float(igst),
         "rate_excl": float(rate_excl),
-        "total": float(gross),
+        "rate_incl": float(rate_incl),
+        "total": float(line_total),
     }
+
+
+def calculate_gst_inclusive_line(inclusive_rate, qty, gst_rate=0.0, gst_type="CGST+SGST", gst_enabled=True, discount=0.0):
+    """Extract taxable value and GST components from a GST-inclusive unit rate."""
+    return calculate_gst_line(
+        inclusive_rate, qty, gst_rate=gst_rate, gst_type=gst_type,
+        gst_enabled=gst_enabled, discount=discount, tax_mode="inclusive"
+    )
 
 
 def round_invoice_total(raw_total, apply_round_off=True):
@@ -83,6 +104,23 @@ def effective_inclusive_sales_rate(item) -> float:
     if qty > 0 and tax_amt > 0.01 and abs(base_amt - tax_val) <= 0.02 and abs(base_amt - (tax_val + tax_amt)) > 0.02:
         return float(_q2(Decimal(str(tax_val + tax_amt + disc)) / Decimal(str(qty))))
     return rate
+
+
+def effective_sale_tax_mode(sale) -> str:
+    """Return 'inclusive' or 'exclusive' for a SalesMaster record."""
+    mode = getattr(sale, 'tax_mode', None)
+    if mode in ('inclusive', 'exclusive'):
+        return mode
+    for item in getattr(sale, 'items', []) or []:
+        disc = float(getattr(item, 'discount', 0.0) or 0.0)
+        qty = float(getattr(item, 'qty', 0.0) or 0.0)
+        rate = float(getattr(item, 'rate', 0.0) or 0.0)
+        tax_val = float(getattr(item, 'taxable_value', 0.0) or 0.0)
+        tax_amt = float(getattr(item, 'tax_amount', 0.0) or 0.0)
+        base_amt = (qty * rate) - disc
+        if qty > 0 and tax_amt > 0.01 and abs(base_amt - tax_val) <= 0.02 and abs(base_amt - (tax_val + tax_amt)) > 0.02:
+            return 'exclusive'
+    return 'inclusive'
 
 
 def format_inr(val, decimals=2, symbol=False):

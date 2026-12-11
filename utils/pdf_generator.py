@@ -537,9 +537,9 @@ def _build_sales_invoice_copy(invoice_data, copy_label):
 
 def generate_sales_pdf(invoice_data, file_path):
     """
-    Generates a 2-page Tally-style Tax Invoice PDF:
-      Page 1: (ORIGINAL FOR RECIPIENT)
-      Page 2: (DUPLICATE FOR TRANSPORTER)
+    Generates Tally-style Tax Invoice PDF:
+      - pdf_copies == 'original': Page 1 only (ORIGINAL FOR RECIPIENT)
+      - pdf_copies == 'both' (default): 2 pages (ORIGINAL FOR RECIPIENT + DUPLICATE FOR TRANSPORTER)
     """
     doc = SimpleDocTemplate(
         file_path,
@@ -552,8 +552,9 @@ def generate_sales_pdf(invoice_data, file_path):
 
     story = []
     story.extend(_build_sales_invoice_copy(invoice_data, "(ORIGINAL FOR RECIPIENT)"))
-    story.append(PageBreak())
-    story.extend(_build_sales_invoice_copy(invoice_data, "(DUPLICATE FOR TRANSPORTER)"))
+    if invoice_data.get("pdf_copies", "both") != "original":
+        story.append(PageBreak())
+        story.extend(_build_sales_invoice_copy(invoice_data, "(DUPLICATE FOR TRANSPORTER)"))
     doc.build(story)
 
 

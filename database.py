@@ -441,6 +441,7 @@ def init_db():
     # Schema migration: check and add Tally/GST invoice metadata columns to sales_master
     sales_extra_cols = [
         ("round_off", "REAL DEFAULT 0.0"),
+        ("tax_mode", "TEXT DEFAULT 'inclusive'"),
         ("delivery_note", "TEXT"),
         ("payment_terms", "TEXT"),
         ("reference_no", "TEXT"),

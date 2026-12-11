@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTable
                              QDialogButtonBox)
 from PySide6.QtCore import Qt, QDate
 from PySide6.QtGui import QColor
-from utils.formatters import format_inr, calculate_gst_inclusive_line
+from utils.formatters import format_inr, calculate_gst_line, effective_sale_tax_mode
 from database import Session
 from sqlalchemy.orm import joinedload
 from models import Product, Customer, Supplier, BankAccount, SalesMaster, SalesItem, PurchaseMaster, PurchaseItem, ServiceJob, ServicePart, CashTransaction, BankTransaction, Payment, SalesReturnMaster, SalesReturnItem, PurchaseReturnMaster, PurchaseReturnItem, Godown, GodownStock
@@ -1966,8 +1966,10 @@ class ReportsView(QWidget):
                             i_sgst = float(getattr(item, 'sgst_amount', 0.0) or 0.0)
                             i_igst = float(getattr(item, 'igst_amount', 0.0) or 0.0)
                         else:
-                            calc = calculate_gst_inclusive_line(
-                                item.rate, item.qty, r_raw, gst_type, gst_enabled=True, discount=getattr(item, 'discount', 0.0) or 0.0
+                            calc = calculate_gst_line(
+                                item.rate, item.qty, r_raw, gst_type, gst_enabled=True,
+                                discount=getattr(item, 'discount', 0.0) or 0.0,
+                                tax_mode=effective_sale_tax_mode(s)
                             )
                             i_taxable = calc["taxable_value"]
                             i_tax = calc["tax_amount"]
@@ -2224,8 +2226,10 @@ class ReportsView(QWidget):
                         i_sgst = float(getattr(item, 'sgst_amount', 0.0) or 0.0)
                         i_igst = float(getattr(item, 'igst_amount', 0.0) or 0.0)
                     else:
-                        calc = calculate_gst_inclusive_line(
-                            item.rate, item.qty, r_raw, gst_type, gst_enabled=True, discount=getattr(item, 'discount', 0.0) or 0.0
+                        calc = calculate_gst_line(
+                            item.rate, item.qty, r_raw, gst_type, gst_enabled=True,
+                            discount=getattr(item, 'discount', 0.0) or 0.0,
+                            tax_mode=effective_sale_tax_mode(s)
                         )
                         i_taxable = calc["taxable_value"]
                         i_tax = calc["tax_amount"]
