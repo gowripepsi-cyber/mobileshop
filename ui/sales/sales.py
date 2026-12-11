@@ -209,6 +209,7 @@ class SalesView(QWidget):
         self.gst_type_combo.setMinimumWidth(120)
         self.gst_type_combo.view().setMinimumWidth(150)
         self.gst_type_combo.currentTextChanged.connect(self.update_summary)
+        self.gst_type_combo.activated.connect(self.on_gst_type_activated)
         self.gst_enabled_label = QLabel("Tax Invoicing")
         self.gst_enabled_label.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #475569;")
 
@@ -684,6 +685,8 @@ class SalesView(QWidget):
     def toggle_dispatch_panel(self, checked):
         self.dispatch_panel.setVisible(checked)
         self.dispatch_toggle_btn.setText("▾ Dispatch / Order Details" if checked else "▸ Dispatch / Order Details")
+        if not getattr(self, 'editing_sales_id', None):
+            self._save_setting('sales_dispatch_expanded', 'true' if checked else 'false')
 
     def on_customer_changed(self):
         cust_id = self.customer_combo.currentData()
@@ -871,22 +874,51 @@ class SalesView(QWidget):
             self.customer_combo.blockSignals(False)
             self.bank_combo.blockSignals(False)
 
-            # Load global GST setting and preferred tax calculation mode
+            # Load global GST setting and saved new-entry defaults
             self.gst_globally_enabled = False
             gst_setting = session.query(Setting).filter_by(key='enable_gst').first()
             if gst_setting and gst_setting.value == 'true':
                 self.gst_globally_enabled = True
-            if not self.editing_sales_id and hasattr(self, 'tax_mode_combo'):
-                tm_setting = session.query(Setting).filter_by(key='sales_tax_mode').first()
-                pref_mode = tm_setting.value if (tm_setting and tm_setting.value in ('inclusive', 'exclusive')) else 'inclusive'
-                self.tax_mode_combo.blockSignals(True)
-                tm_idx = self.tax_mode_combo.findData(pref_mode)
-                if tm_idx >= 0:
-                    self.tax_mode_combo.setCurrentIndex(tm_idx)
-                self.tax_mode_combo.blockSignals(False)
+
+            def _get_pref(k, default=None):
+                row = session.query(Setting).filter_by(key=k).first()
+                return row.value if (row and row.value is not None) else default
+
+            if not self.editing_sales_id:
+                pref_gst_checked = (_get_pref('sales_gst_checked', 'false') == 'true')
+                self.gst_enabled_checkbox.blockSignals(True)
+                self.gst_enabled_checkbox.setChecked(pref_gst_checked)
+                self.gst_enabled_checkbox.blockSignals(False)
+
+                if hasattr(self, 'gst_type_combo'):
+                    pref_gst_type = _get_pref('sales_gst_type', 'CGST+SGST')
+                    if pref_gst_type in ('CGST+SGST', 'IGST'):
+                        self.gst_type_combo.blockSignals(True)
+                        self.gst_type_combo.setCurrentText(pref_gst_type)
+                        self.gst_type_combo.blockSignals(False)
+
+                if hasattr(self, 'tax_mode_combo'):
+                    pref_mode = _get_pref('sales_tax_mode', 'inclusive')
+                    if pref_mode not in ('inclusive', 'exclusive'):
+                        pref_mode = 'inclusive'
+                    self.tax_mode_combo.blockSignals(True)
+                    tm_idx = self.tax_mode_combo.findData(pref_mode)
+                    if tm_idx >= 0:
+                        self.tax_mode_combo.setCurrentIndex(tm_idx)
+                    self.tax_mode_combo.blockSignals(False)
+
+                if hasattr(self, 'dispatch_toggle_btn'):
+                    pref_disp = (_get_pref('sales_dispatch_expanded', 'false') == 'true')
+                    self.dispatch_toggle_btn.blockSignals(True)
+                    self.dispatch_toggle_btn.setChecked(pref_disp)
+                    self.dispatch_toggle_btn.blockSignals(False)
+                    self.dispatch_panel.setVisible(pref_disp)
+                    self.dispatch_toggle_btn.setText("▾ Dispatch / Order Details" if pref_disp else "▸ Dispatch / Order Details")
+
             if hasattr(self, 'pdf_copies_combo'):
-                pc_setting = session.query(Setting).filter_by(key='sales_pdf_copies').first()
-                pref_copies = pc_setting.value if (pc_setting and pc_setting.value in ('both', 'original')) else 'both'
+                pref_copies = _get_pref('sales_pdf_copies', 'both')
+                if pref_copies not in ('both', 'original'):
+                    pref_copies = 'both'
                 self.pdf_copies_combo.blockSignals(True)
                 pc_idx = self.pdf_copies_combo.findData(pref_copies)
                 if pc_idx >= 0:
@@ -1094,7 +1126,13 @@ class SalesView(QWidget):
             self._save_setting('sales_tax_mode', self.current_tax_mode())
         self.apply_gst_visibility()
 
+    def on_gst_type_activated(self):
+        if not getattr(self, 'editing_sales_id', None):
+            self._save_setting('sales_gst_type', self.gst_type_combo.currentText())
+
     def on_gst_checkbox_changed(self):
+        if not getattr(self, 'editing_sales_id', None):
+            self._save_setting('sales_gst_checked', 'true' if self.gst_enabled_checkbox.isChecked() else 'false')
         self.apply_gst_visibility()
 
     def apply_gst_visibility(self):
@@ -1446,8 +1484,6 @@ class SalesView(QWidget):
     def _reset_dispatch_fields(self):
         for _, w in self._dispatch_field_map():
             w.clear()
-        if hasattr(self, 'dispatch_toggle_btn'):
-            self.dispatch_toggle_btn.setChecked(False)
 
     def _build_invoice_pdf_data(self, session, sale, pdf_items, customer):
         def get_set(k, default=""):
