@@ -5,6 +5,8 @@ __pycache__/
 # Database
 inventory.db
 backups/
+companies/
+companies.json
 *.db
 
 # Invoices

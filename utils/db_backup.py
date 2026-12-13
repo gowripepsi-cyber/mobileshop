@@ -1,49 +1,57 @@
 import shutil
 import os
 import datetime
+import re
+from database import get_active_db_path, get_active_company, switch_company_db
 
-DB_FILE = "inventory.db"
 
 def backup_db(destination_dir):
     """
-    Copies the sqlite db file to destination_dir with a timestamp.
+    Copies the active company's sqlite db file to destination_dir with a timestamp.
     """
-    if not os.path.exists(DB_FILE):
+    db_file = get_active_db_path()
+    if not os.path.exists(db_file):
         return False, "Database file does not exist."
-    
+
+    comp = get_active_company()
+    slug = re.sub(r'[^a-zA-Z0-9]+', '_', comp.get("name", "company")).strip('_').lower() or "company"
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_filename = f"inventory_backup_{timestamp}.db"
+    backup_filename = f"{slug}_backup_{timestamp}.db"
     destination_path = os.path.join(destination_dir, backup_filename)
-    
+
     try:
-        shutil.copy2(DB_FILE, destination_path)
+        shutil.copy2(db_file, destination_path)
         return True, destination_path
     except Exception as e:
         return False, str(e)
 
+
 def restore_db(backup_file_path):
     """
-    Overwrites the current db file with the backup_file_path.
+    Overwrites the active company's db file with backup_file_path.
     """
     if not os.path.exists(backup_file_path):
         return False, "Selected backup file does not exist."
-    
+
+    db_file = get_active_db_path()
     try:
         # Before copy, check if destination exists and make a temp backup just in case
-        if os.path.exists(DB_FILE):
-            temp_backup = DB_FILE + ".tmp"
-            shutil.copy2(DB_FILE, temp_backup)
-        
-        shutil.copy2(backup_file_path, DB_FILE)
-        
+        if os.path.exists(db_file):
+            temp_backup = db_file + ".tmp"
+            shutil.copy2(db_file, temp_backup)
+
+        shutil.copy2(backup_file_path, db_file)
+
         # Clean up temp
-        if os.path.exists(DB_FILE + ".tmp"):
-            os.remove(DB_FILE + ".tmp")
-            
-        return True, "Database restored successfully. Please restart the application to reload changes."
+        if os.path.exists(db_file + ".tmp"):
+            os.remove(db_file + ".tmp")
+
+        comp = get_active_company()
+        switch_company_db(comp["id"])
+        return True, f"Database for '{comp.get('name', 'Active Company')}' restored successfully. Please restart the application to reload changes."
     except Exception as e:
         # Rollback temp backup if copy failed
-        if os.path.exists(DB_FILE + ".tmp"):
-            shutil.copy2(DB_FILE + ".tmp", DB_FILE)
-            os.remove(DB_FILE + ".tmp")
+        if os.path.exists(db_file + ".tmp"):
+            shutil.copy2(db_file + ".tmp", db_file)
+            os.remove(db_file + ".tmp")
         return False, f"Failed to restore: {e}"

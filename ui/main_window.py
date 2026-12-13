@@ -23,6 +23,7 @@ class MainWindow(QMainWindow):
     def __init__(self, user_data, parent=None):
         super().__init__(parent)
         self.user_data = user_data
+        self._relaunch_mode = None
         self.setWindowTitle("Inventory & Accounting Management System")
         self.setMinimumSize(1200, 750)
         self.init_ui()
@@ -258,6 +259,31 @@ class MainWindow(QMainWindow):
 
         header_layout.addSpacerItem(QSpacerItem(40, 20, QSizePolicy.Expanding, QSizePolicy.Minimum))
 
+        from database import get_active_company
+        active_comp = get_active_company()
+        self.company_btn = QPushButton(f"🏢 {active_comp.get('name', 'Company')} ▾")
+        self.company_btn.setToolTip("Switch Company or Create New Company")
+        self.company_btn.setCursor(Qt.PointingHandCursor)
+        self.company_btn.setFixedHeight(34)
+        self.company_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #f1f5f9;
+                color: #0f172a;
+                font-size: 12.5px;
+                font-weight: 700;
+                border: 1px solid #cbd5e1;
+                border-radius: 8px;
+                padding: 0px 12px;
+            }
+            QPushButton:hover {
+                background-color: #e2e8f0;
+            }
+        """)
+        self.company_btn.clicked.connect(self.open_company_manager)
+        header_layout.addWidget(self.company_btn)
+
+        header_layout.addSpacing(12)
+
         user_info = QLabel(f"{tr('Welcome')}, {self.user_data['username']} ({self.user_data['role']})")
         user_info.setStyleSheet("color: #475569; font-size: 13px; font-weight: 600;")
         header_layout.addWidget(user_info)
@@ -372,6 +398,8 @@ class MainWindow(QMainWindow):
             shop_name_setting = session.query(Setting).filter_by(key='shop_name').first()
             name = shop_name_setting.value.upper() if shop_name_setting and shop_name_setting.value else "SUN COMPUTERS,"
             self.logo_label.setText(name)
+            if hasattr(self, 'company_btn'):
+                self.company_btn.setText(f"🏢 {name} ▾")
 
             # Update shop logo / emblem
             logo_setting = session.query(Setting).filter_by(key='shop_logo').first()
@@ -540,12 +568,20 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'masters_view'):
                 self.masters_view.trigger_add_action()
 
+    def open_company_manager(self):
+        from ui.company_dialog import CompanyManagerDialog
+        dlg = CompanyManagerDialog(parent=self)
+        if dlg.exec() == CompanyManagerDialog.Accepted and dlg.switched_company:
+            self._relaunch_mode = "switch_company"
+            self.close()
+
     def handle_logout(self):
         confirm = QMessageBox.question(
             self, "Confirm Logout", "Are you sure you want to log out?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if confirm == QMessageBox.Yes:
+            self._relaunch_mode = "login"
             self.close()
 
     def check_low_stock_alert(self, manual=False):

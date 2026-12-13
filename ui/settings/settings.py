@@ -7,7 +7,12 @@ import shutil
 import datetime
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
-from database import Session, Setting, User, get_hash, engine, init_db
+import database
+from database import (
+    Session, Setting, User, get_hash, init_db,
+    get_active_db_path, get_active_company, sync_active_company_name,
+    is_login_company_controls_enabled, set_login_company_controls_enabled
+)
 from utils.db_backup import backup_db, restore_db
 from utils.ui_helpers import setup_password_toggle
 from utils.translator import tr
@@ -518,12 +523,30 @@ class SettingsView(QWidget):
         form_layout.addRow("Default Low Stock Alert Limit:", self.default_low_stock_spin)
         form_layout.addRow("", self.enable_gst_checkbox)
 
+        shop_btn_row = QHBoxLayout()
+        shop_btn_row.setSpacing(10)
         self.save_shop_btn = QPushButton("Save Details")
         self.save_shop_btn.setObjectName("btn_theme_primary")
         self.save_shop_btn.setProperty("class", "btn-success")
         self.save_shop_btn.setFixedHeight(36)
         self.save_shop_btn.clicked.connect(self.save_shop_details)
-        form_layout.addRow("", self.save_shop_btn)
+        shop_btn_row.addWidget(self.save_shop_btn)
+
+        self.manage_companies_btn = QPushButton("🏢 Manage / Create Companies")
+        self.manage_companies_btn.setProperty("class", "btn-secondary")
+        self.manage_companies_btn.setFixedHeight(36)
+        self.manage_companies_btn.clicked.connect(self.open_company_manager_and_sync)
+        shop_btn_row.addWidget(self.manage_companies_btn)
+        form_layout.addRow("", shop_btn_row)
+
+        self.login_company_toggle_btn = QPushButton()
+        self.login_company_toggle_btn.setFixedHeight(34)
+        self.login_company_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.login_company_toggle_btn.setToolTip("Enable or disable Company selection combo and + New Company button on the Login screen")
+        self.login_company_toggle_btn.clicked.connect(self.toggle_login_company_controls)
+        from ui.company_dialog import style_login_company_toggle_btn
+        style_login_company_toggle_btn(self.login_company_toggle_btn, is_login_company_controls_enabled())
+        form_layout.addRow("Login Company Combo & +New:", self.login_company_toggle_btn)
 
         card_layout.addLayout(form_layout)
         container_layout.addWidget(card)
@@ -726,6 +749,10 @@ class SettingsView(QWidget):
             if s_lim and s_lim.value and s_lim.value.isdigit():
                 self.default_low_stock_spin.setValue(int(s_lim.value))
 
+            if hasattr(self, 'login_company_toggle_btn'):
+                from ui.company_dialog import style_login_company_toggle_btn
+                style_login_company_toggle_btn(self.login_company_toggle_btn, is_login_company_controls_enabled())
+
             if hasattr(self, 'user_mgmt_tab'):
                 self.user_mgmt_tab.refresh_data()
 
@@ -799,7 +826,8 @@ class SettingsView(QWidget):
             elif getattr(self, 'selected_logo_path', None) and os.path.exists(self.selected_logo_path):
                 os.makedirs("assets", exist_ok=True)
                 ext = os.path.splitext(self.selected_logo_path)[1].lower() or ".png"
-                dest_path = os.path.abspath(f"assets/shop_logo{ext}")
+                comp_id = get_active_company().get("id", "default")
+                dest_path = os.path.abspath(f"assets/shop_logo_{comp_id}{ext}")
                 if os.path.abspath(self.selected_logo_path) != dest_path:
                     import shutil
                     shutil.copy2(self.selected_logo_path, dest_path)
@@ -829,6 +857,7 @@ class SettingsView(QWidget):
                 s_lim.value = str(self.default_low_stock_spin.value())
 
             session.commit()
+            sync_active_company_name(name)
             QMessageBox.information(self, "Success", "Shop profile details updated successfully.")
 
             # Apply theme globally across application
@@ -1271,13 +1300,14 @@ class SettingsView(QWidget):
             return
 
         # 1. Automatic safety backup before dropping data
-        backup_dir = os.path.join(os.path.dirname(os.path.abspath("inventory.db")), "backups")
+        active_db_file = get_active_db_path()
+        backup_dir = os.path.join(os.path.dirname(os.path.abspath(active_db_file)), "backups")
         os.makedirs(backup_dir, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         safety_backup = os.path.join(backup_dir, f"auto_backup_before_factory_restore_{ts}.db")
         try:
-            if os.path.exists("inventory.db"):
-                shutil.copy2("inventory.db", safety_backup)
+            if os.path.exists(active_db_file):
+                shutil.copy2(active_db_file, safety_backup)
         except Exception as b_err:
             print(f"Safety backup notice: {b_err}")
 
@@ -1285,10 +1315,11 @@ class SettingsView(QWidget):
         session = Session()
         try:
             session.close()
-            engine.dispose()
+            database.Session.remove()
+            database.engine.dispose()
 
             from models import Base
-            Base.metadata.drop_all(engine)
+            Base.metadata.drop_all(database.engine)
             init_db()
 
             QMessageBox.information(
@@ -1311,6 +1342,20 @@ class SettingsView(QWidget):
 
     def wipe_all_data(self):
         self.factory_restore_data()
+
+    def toggle_login_company_controls(self):
+        from ui.company_dialog import style_login_company_toggle_btn
+        new_state = not is_login_company_controls_enabled()
+        set_login_company_controls_enabled(new_state)
+        style_login_company_toggle_btn(self.login_company_toggle_btn, new_state)
+
+    def open_company_manager_and_sync(self):
+        fn = getattr(self.window(), 'open_company_manager', None)
+        if fn:
+            fn()
+        if hasattr(self, 'login_company_toggle_btn'):
+            from ui.company_dialog import style_login_company_toggle_btn
+            style_login_company_toggle_btn(self.login_company_toggle_btn, is_login_company_controls_enabled())
 
     def copy_to_clipboard(self, text, label):
         from PySide6.QtWidgets import QApplication

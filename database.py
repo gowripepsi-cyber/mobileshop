@@ -1,14 +1,278 @@
+import datetime
 import hashlib
+import json
+import os
 import re
+import sqlite3
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, scoped_session
 from models import Base, User, BankAccount, CashTransaction, BankTransaction, Setting, Category, FundTransfer, DirectTransaction, MoneyTransfer, SalesReturnMaster, SalesReturnItem, PurchaseReturnMaster, PurchaseReturnItem, Product, Brand, ProductModel, Unit, ExpenseCategory, Expense, Staff, StaffAttendance, StaffSalaryPayment, ExistingStockMaster, ExistingStockItem, PurchaseOrderMaster, PurchaseOrderItem, Godown, GodownStock, GodownTransfer, GodownTransferItem
 
-DATABASE_URL = "sqlite:///inventory.db"
+COMPANIES_FILE = "companies.json"
+COMPANIES_DIR = "companies"
+DEFAULT_DB_PATH = "inventory.db"
+
+
+def _sqlite_url(db_path: str) -> str:
+    norm = os.path.normpath(db_path).replace("\\", "/")
+    return f"sqlite:///{norm}"
+
+
+def _read_shop_name_from_sqlite(db_path: str) -> str:
+    if not os.path.exists(db_path):
+        return "Default Company"
+    try:
+        conn = sqlite3.connect(db_path)
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='settings'")
+        if cur.fetchone():
+            cur.execute("SELECT value FROM settings WHERE key='shop_name'")
+            row = cur.fetchone()
+            if row and row[0]:
+                conn.close()
+                return str(row[0]).strip()
+        conn.close()
+    except Exception:
+        pass
+    return "Default Company"
+
+
+def load_companies_registry() -> dict:
+    """Return company registry dict, preserving existing inventory.db as default company."""
+    if os.path.exists(COMPANIES_FILE):
+        try:
+            with open(COMPANIES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("companies"):
+                if not data.get("active_company_id"):
+                    data["active_company_id"] = data["companies"][0]["id"]
+                return data
+        except Exception:
+            pass
+    default_name = _read_shop_name_from_sqlite(DEFAULT_DB_PATH)
+    return {
+        "active_company_id": "default",
+        "companies": [
+            {
+                "id": "default",
+                "name": default_name,
+                "db_path": DEFAULT_DB_PATH,
+                "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        ],
+    }
+
+
+def save_companies_registry(data: dict):
+    with open(COMPANIES_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def ensure_companies_registry() -> dict:
+    reg = load_companies_registry()
+    if not os.path.exists(COMPANIES_FILE):
+        save_companies_registry(reg)
+    return reg
+
+
+def is_login_company_controls_enabled() -> bool:
+    reg = load_companies_registry()
+    return bool(reg.get("show_login_company_controls", True))
+
+
+def set_login_company_controls_enabled(enabled: bool):
+    reg = ensure_companies_registry()
+    reg["show_login_company_controls"] = bool(enabled)
+    save_companies_registry(reg)
+
+
+def get_active_company() -> dict:
+    reg = load_companies_registry()
+    active_id = reg.get("active_company_id")
+    for c in reg.get("companies", []):
+        if c.get("id") == active_id:
+            return c
+    return reg["companies"][0]
+
+
+def get_active_db_path() -> str:
+    comp = get_active_company()
+    db_path = comp.get("db_path") or DEFAULT_DB_PATH
+    if db_path != DEFAULT_DB_PATH and not os.path.exists(db_path):
+        # Fallback if a custom company DB was manually removed
+        parent = os.path.dirname(db_path)
+        if not parent or not os.path.exists(parent):
+            return DEFAULT_DB_PATH
+    return db_path
+
+
+DATABASE_URL = _sqlite_url(get_active_db_path())
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 session_factory = sessionmaker(bind=engine)
 Session = scoped_session(session_factory)
+
+
+def _bind_engine(db_path: str):
+    global engine, session_factory, Session, DATABASE_URL
+    try:
+        Session.remove()
+    except Exception:
+        pass
+    try:
+        engine.dispose()
+    except Exception:
+        pass
+    parent = os.path.dirname(db_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    DATABASE_URL = _sqlite_url(db_path)
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+    session_factory.configure(bind=engine)
+    Session.configure(bind=engine)
+    return engine
+
+
+def switch_company_db(company_id: str) -> dict:
+    """Switch active database connection to the given company ID and initialize schema."""
+    reg = ensure_companies_registry()
+    target = next((c for c in reg.get("companies", []) if c.get("id") == company_id), None)
+    if not target:
+        raise ValueError(f"Company '{company_id}' not found.")
+    _bind_engine(target["db_path"])
+    reg["active_company_id"] = company_id
+    save_companies_registry(reg)
+    init_db()
+    return target
+
+
+def create_company(name: str, contact: str = "", address: str = "", gst: str = "",
+                   enable_gst: bool = True, admin_username: str = "admin", admin_password: str = "admin",
+                   activate: bool = True) -> dict:
+    """Create a brand new isolated company database, initialize defaults, and optionally switch to it."""
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Company name is required.")
+
+    reg = ensure_companies_registry()
+    prev_active_id = reg.get("active_company_id")
+    slug = re.sub(r'[^a-z0-9]+', '_', clean_name.lower()).strip('_') or "company"
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    comp_id = f"comp_{stamp}"
+    existing_ids = {c.get("id") for c in reg.get("companies", [])}
+    counter = 1
+    while comp_id in existing_ids:
+        counter += 1
+        comp_id = f"comp_{stamp}_{counter}"
+
+    os.makedirs(COMPANIES_DIR, exist_ok=True)
+    db_path = f"{COMPANIES_DIR}/{slug}_{stamp}{'' if counter == 1 else f'_{counter}'}.db"
+
+    entry = {
+        "id": comp_id,
+        "name": clean_name,
+        "db_path": db_path,
+        "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    reg["companies"].append(entry)
+    reg["active_company_id"] = comp_id if activate else prev_active_id
+    save_companies_registry(reg)
+
+    _bind_engine(db_path)
+    init_db()
+
+    # Apply company profile & admin credentials to the newly initialized database
+    from utils.formatters import get_state_from_gstin
+    state_name, state_code = get_state_from_gstin(gst)
+    session = Session()
+    try:
+        def _set(k, v):
+            row = session.query(Setting).filter_by(key=k).first()
+            if not row:
+                session.add(Setting(key=k, value=v))
+            else:
+                row.value = v
+
+        _set("shop_name", clean_name)
+        _set("shop_contact", (contact or "").strip())
+        _set("shop_address", (address or "").strip())
+        _set("shop_gst", (gst or "").strip().upper())
+        _set("shop_state", state_name)
+        _set("shop_state_code", state_code)
+        _set("shop_logo", "")
+        _set("enable_gst", "true" if enable_gst else "false")
+
+        uname = (admin_username or "admin").strip() or "admin"
+        pwd = admin_password or "admin"
+        admin_user = session.query(User).filter_by(username="admin").first()
+        if admin_user:
+            admin_user.username = uname
+            admin_user.password_hash = get_hash(pwd)
+            admin_user.full_name = f"{clean_name} Administrator"
+            admin_user.role = "Administrator"
+            admin_user.is_active = True
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+    if not activate and prev_active_id:
+        prev_target = next((c for c in reg.get("companies", []) if c.get("id") == prev_active_id), None)
+        if prev_target:
+            _bind_engine(prev_target["db_path"])
+
+    return entry
+
+
+def rename_company(company_id: str, new_name: str):
+    clean = (new_name or "").strip()
+    if not clean:
+        raise ValueError("Company name cannot be empty.")
+    reg = ensure_companies_registry()
+    for c in reg.get("companies", []):
+        if c.get("id") == company_id:
+            c["name"] = clean
+            break
+    save_companies_registry(reg)
+    if reg.get("active_company_id") == company_id:
+        sync_active_company_name(clean)
+
+
+def sync_active_company_name(new_name: str):
+    clean = (new_name or "").strip()
+    if not clean:
+        return
+    reg = ensure_companies_registry()
+    active_id = reg.get("active_company_id")
+    changed = False
+    for c in reg.get("companies", []):
+        if c.get("id") == active_id and c.get("name") != clean:
+            c["name"] = clean
+            changed = True
+            break
+    if changed:
+        save_companies_registry(reg)
+
+
+def delete_company(company_id: str):
+    reg = ensure_companies_registry()
+    if reg.get("active_company_id") == company_id:
+        raise ValueError("Cannot delete the currently active company. Switch to another company first.")
+    if len(reg.get("companies", [])) <= 1:
+        raise ValueError("Cannot delete the last remaining company.")
+    target = next((c for c in reg["companies"] if c.get("id") == company_id), None)
+    if not target:
+        raise ValueError("Company not found.")
+    reg["companies"] = [c for c in reg["companies"] if c.get("id") != company_id]
+    save_companies_registry(reg)
+    db_path = target.get("db_path")
+    if db_path and os.path.abspath(db_path) != os.path.abspath(DEFAULT_DB_PATH) and os.path.exists(db_path):
+        try:
+            os.remove(db_path)
+        except Exception:
+            pass
 
 def get_hash(password: str) -> str:
     return hashlib.sha256(password.encode('utf-8')).hexdigest()

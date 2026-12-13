@@ -1,16 +1,17 @@
 import datetime
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, 
-                             QMessageBox, QCheckBox, QFrame, QGraphicsDropShadowEffect)
+                             QMessageBox, QCheckBox, QFrame, QGraphicsDropShadowEffect, QComboBox)
 from PySide6.QtCore import Qt, QTimer, QEvent
 from PySide6.QtGui import QColor
-from database import Session, User, get_hash, Setting
+from database import Session, User, get_hash, Setting, load_companies_registry, switch_company_db, is_login_company_controls_enabled
 from utils.ui_helpers import setup_password_toggle
 
 class LoginWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
+        comp_visible = is_login_company_controls_enabled()
         self.setWindowTitle("Login - SUN INVENTORY & SERVICE LITE")
-        self.setFixedSize(510, 440)
+        self.setFixedSize(510, 490 if comp_visible else 445)
         # Frameless window without native OS top title bar & transparent background for true rounded corners
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -107,8 +108,42 @@ class LoginWindow(QDialog):
         # Subtitle
         sub_label = QLabel("Management System Login")
         sub_label.setAlignment(Qt.AlignCenter)
-        sub_label.setStyleSheet("font-size: 13px; color: #64748b; margin-bottom: 6px;")
+        sub_label.setStyleSheet("font-size: 13px; color: #64748b; margin-bottom: 4px;")
         card_layout.addWidget(sub_label)
+
+        # Company Selector + Create New Company button
+        comp_row = QHBoxLayout()
+        comp_row.setContentsMargins(0, 0, 0, 2)
+        comp_row.setSpacing(6)
+
+        self.company_combo = QComboBox()
+        self.company_combo.setFixedHeight(38)
+        self.company_combo.currentIndexChanged.connect(self.on_company_changed)
+        comp_row.addWidget(self.company_combo, 1)
+
+        self.new_company_btn = QPushButton("+ New Company")
+        self.new_company_btn.setFixedHeight(38)
+        self.new_company_btn.setCursor(Qt.PointingHandCursor)
+        self.new_company_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #f1f5f9;
+                color: #0f172a;
+                font-size: 12px;
+                font-weight: 600;
+                border: 1px solid #cbd5e1;
+                border-radius: 8px;
+                padding: 0px 10px;
+            }
+            QPushButton:hover {
+                background-color: #e2e8f0;
+            }
+        """)
+        self.new_company_btn.clicked.connect(self.handle_create_company)
+        comp_row.addWidget(self.new_company_btn)
+        card_layout.addLayout(comp_row)
+        self.company_combo.setVisible(is_login_company_controls_enabled())
+        self.new_company_btn.setVisible(is_login_company_controls_enabled())
+        self.load_companies()
 
         # Username Input
         self.username_input = QLineEdit()
@@ -224,6 +259,75 @@ class LoginWindow(QDialog):
 
     def handle_password_return(self):
         self.login_btn.setFocus()
+
+    def load_companies(self):
+        reg = load_companies_registry()
+        active_id = reg.get("active_company_id")
+        self.company_combo.blockSignals(True)
+        self.company_combo.clear()
+        sel_idx = 0
+        for i, c in enumerate(reg.get("companies", [])):
+            self.company_combo.addItem(f"🏢 {c.get('name', 'Company')}", c.get("id"))
+            if c.get("id") == active_id:
+                sel_idx = i
+        self.company_combo.setCurrentIndex(sel_idx)
+        self.company_combo.blockSignals(False)
+
+    def on_company_changed(self):
+        comp_id = self.company_combo.currentData()
+        if not comp_id:
+            return
+        try:
+            switch_company_db(comp_id)
+            self._apply_login_theme()
+            self.username_input.clear()
+            self.password_input.clear()
+            self.remember_cb.setChecked(False)
+            self.error_label.setText("")
+            self.load_remembered_credentials()
+        except Exception as e:
+            QMessageBox.critical(self, "Company Switch Error", f"Failed to switch company: {e}")
+
+    def _apply_login_theme(self):
+        theme_hex = self.get_theme_color()
+        c = QColor(theme_hex)
+        if not c.isValid():
+            c = QColor("#8fd53b")
+        theme_hex = c.name()
+        hover_hex = c.darker(110).name()
+        lum = (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255.0
+        btn_text_color = "#0f172a" if lum > 0.55 else "#ffffff"
+        self.card.setStyleSheet(f"""
+            QFrame#login_card {{
+                background-color: #ffffff;
+                border: 2px solid {theme_hex};
+                border-radius: 24px;
+            }}
+        """)
+        self.login_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {theme_hex};
+                color: {btn_text_color};
+                font-weight: bold;
+                font-size: 14px;
+                border: none;
+                border-radius: 12px;
+            }}
+            QPushButton:hover {{
+                background-color: {hover_hex};
+            }}
+        """)
+
+    def handle_create_company(self):
+        from ui.company_dialog import CreateCompanyDialog
+        dlg = CreateCompanyDialog(activate_on_create=True, parent=self)
+        if dlg.exec() == QDialog.Accepted and dlg.created_company:
+            self.load_companies()
+            self._apply_login_theme()
+            self.username_input.setText(dlg.admin_user_input.text().strip() or "admin")
+            self.password_input.clear()
+            self.password_input.setFocus()
+            self.error_label.setText("")
 
     def load_remembered_credentials(self):
         session = Session()

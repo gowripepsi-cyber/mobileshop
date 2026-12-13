@@ -11,11 +11,25 @@ from PySide6.QtGui import QIcon
 # Restore original import function
 builtins.__import__ = _original_import
 
-from database import init_db
-from styles import GLOBAL_STYLE
+from database import init_db, ensure_companies_registry, Session, Setting, User
+from styles import GLOBAL_STYLE, get_theme_stylesheet
 from ui.login_window import LoginWindow
 from ui.main_window import MainWindow
 from utils.ui_helpers import setup_global_enter_navigation
+
+
+def _apply_active_theme(app):
+    try:
+        sess = Session()
+        theme_set = sess.query(Setting).filter_by(key='theme_color').first()
+        if theme_set and theme_set.value:
+            app.setStyleSheet(get_theme_stylesheet(theme_set.value))
+        else:
+            app.setStyleSheet(GLOBAL_STYLE)
+        sess.close()
+    except Exception:
+        app.setStyleSheet(GLOBAL_STYLE)
+
 
 def main():
     # Ensure current working directory is the application directory when running as an executable
@@ -62,38 +76,64 @@ def main():
         # Permanently activated - proceed quietly
         pass
 
-    # 3. Initialize DB Schema and Seed Records (only if licensed/trial)
+    # 3. Initialize Company Registry & Active DB Schema/Seeds
+    ensure_companies_registry()
     init_db()
-    # Apply persisted theme color if configured
-    try:
-        from database import Session, Setting
-        from styles import get_theme_stylesheet
-        _db_sess = Session()
-        _theme_set = _db_sess.query(Setting).filter_by(key='theme_color').first()
-        if _theme_set and _theme_set.value:
-            app.setStyleSheet(get_theme_stylesheet(_theme_set.value))
-        _db_sess.close()
-    except Exception:
-        pass
 
-    # 4. Authenticate User
-    login = LoginWindow()
-    if login.exec() == LoginWindow.Accepted:
-        # Successful login, spin up dashboard main window
-        user_data = login.user_data
+    # 4. Session loop supporting Login, Log Out, and Live Company Switching
+    next_mode = "login"
+    user_data = None
+    while True:
+        _apply_active_theme(app)
+        if next_mode == "login" or user_data is None:
+            login = LoginWindow()
+            if login.exec() != LoginWindow.Accepted:
+                sys.exit(0)
+            user_data = login.user_data
+            _apply_active_theme(app)
+
         try:
             window = MainWindow(user_data=user_data)
             window.showMaximized()
-            sys.exit(app.exec())
+            app.exec()
         except Exception as e:
             import traceback
             traceback.print_exc()
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.critical(None, "Application Startup Error", f"An unexpected error occurred while loading the main window:\n\n{e}")
             sys.exit(1)
-    else:
-        # User closed login dialog
-        sys.exit(0)
+
+        relaunch_mode = getattr(window, '_relaunch_mode', None)
+        if relaunch_mode == "switch_company":
+            # Seamless switch if current Administrator user exists in target company DB
+            matched_user = None
+            if user_data and user_data.get("role") == "Administrator":
+                sess = Session()
+                try:
+                    u = sess.query(User).filter_by(username=user_data["username"], is_active=True).first()
+                    if u and u.role == "Administrator":
+                        matched_user = {
+                            "id": u.id,
+                            "username": u.username,
+                            "full_name": u.full_name or u.username,
+                            "role": u.role,
+                            "permissions": u.get_permissions(),
+                        }
+                finally:
+                    sess.close()
+            if matched_user:
+                user_data = matched_user
+                next_mode = "switch_company"
+            else:
+                user_data = None
+                next_mode = "login"
+            continue
+        elif relaunch_mode == "login":
+            user_data = None
+            next_mode = "login"
+            continue
+        else:
+            sys.exit(0)
 
 if __name__ == "__main__":
     main()
