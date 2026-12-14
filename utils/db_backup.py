@@ -55,3 +55,43 @@ def restore_db(backup_file_path):
             shutil.copy2(db_file + ".tmp", db_file)
             os.remove(db_file + ".tmp")
         return False, f"Failed to restore: {e}"
+
+
+
+def auto_backup_active_company(keep_last=10):
+    """Create a timestamped SQLite backup in the active company's backup directory and prune old auto-backups."""
+    import os
+    import shutil
+    from datetime import datetime
+    from database import get_active_db_path, get_company_backups_dir
+
+    try:
+        db_path = get_active_db_path()
+        if not os.path.exists(db_path):
+            return False, "Active database file not found."
+
+        backup_dir = get_company_backups_dir()
+        os.makedirs(backup_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest_path = os.path.join(backup_dir, f"auto_backup_{timestamp}.db")
+        shutil.copy2(db_path, dest_path)
+
+        # Keep only the most recent `keep_last` auto backups
+        if keep_last and keep_last > 0:
+            auto_files = sorted(
+                [
+                    os.path.join(backup_dir, f)
+                    for f in os.listdir(backup_dir)
+                    if f.startswith("auto_backup_") and f.endswith(".db")
+                ],
+                key=lambda p: os.path.getmtime(p),
+                reverse=True,
+            )
+            for old_file in auto_files[keep_last:]:
+                try:
+                    os.remove(old_file)
+                except OSError:
+                    pass
+        return True, dest_path
+    except Exception as e:
+        return False, f"Auto-backup failed: {e}"

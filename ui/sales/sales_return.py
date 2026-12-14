@@ -802,6 +802,13 @@ class SalesReturnEntryWidget(QWidget):
 
         date_q = self.date_input.date()
         ret_date = datetime.date(date_q.year(), date_q.month(), date_q.day())
+        from database import validate_period_open
+        ok_p, msg_p = validate_period_open(ret_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            if hasattr(self, 'save_btn'): self.save_btn.setEnabled(True)
+            if hasattr(self, 'save_bottom_btn'): self.save_bottom_btn.setEnabled(True)
+            return
 
         pay_mode = self.pay_mode_combo.currentText()
         bank_id = self.bank_combo.currentData() if pay_mode == "Bank" else None
@@ -887,6 +894,14 @@ class SalesReturnEntryWidget(QWidget):
                 )
                 session.add(ret_item)
 
+                if sn_val:
+                    from models import ProductSerial
+                    for raw_sn in [s.strip() for s in str(sn_val).replace(";", ",").split(",") if s.strip()]:
+                        ps = session.query(ProductSerial).filter_by(serial_no=raw_sn).first()
+                        if ps:
+                            ps.status = "InStock"
+                            ps.sales_id = None
+
                 if prod:
                     prod.stock_qty += item_base_qty
                     if ret_godown_id:
@@ -935,6 +950,27 @@ class SalesReturnEntryWidget(QWidget):
                     bank = session.query(BankAccount).get(bank_id)
                     bank.balance -= refund
 
+            # Persist aggregated GST summary on SalesReturnMaster
+            ret_cgst_sum = sum(float(getattr(ri, "cgst_amount", 0.0) or 0.0) for ri in sales_return.items)
+            ret_sgst_sum = sum(float(getattr(ri, "sgst_amount", 0.0) or 0.0) for ri in sales_return.items)
+            ret_igst_sum = sum(float(getattr(ri, "igst_amount", 0.0) or 0.0) for ri in sales_return.items)
+            sales_return.gst_enabled = bool(ret_gst_sum > 0)
+            sales_return.gst_type = "IGST" if ret_igst_sum > 0 else "CGST+SGST"
+            sales_return.taxable_amount = round(ret_taxable_sum, 2)
+            sales_return.total_cgst = round(ret_cgst_sum, 2)
+            sales_return.total_sgst = round(ret_sgst_sum, 2)
+            sales_return.total_igst = round(ret_igst_sum, 2)
+            sales_return.total_gst = round(ret_gst_sum, 2)
+
+            from database import get_company_invoices_dir, record_audit_log
+            from utils.accounting import post_sales_return_voucher
+            post_sales_return_voucher(session, sales_return, pay_mode=pay_mode)
+            record_audit_log(
+                session, "CREATE_SALES_RETURN", "SalesReturnMaster",
+                entity_id=sales_return.id,
+                summary=f"Credit Note {return_no}: Total=₹{total:.2f}, GST=₹{ret_gst_sum:.2f}",
+            )
+
             session.commit()
 
             # Generate PDF Credit Note
@@ -968,8 +1004,8 @@ class SalesReturnEntryWidget(QWidget):
                 "balance_deducted": adj
             }
 
-            os.makedirs("invoices", exist_ok=True)
-            path = os.path.abspath(f"invoices/{return_no}.pdf")
+            inv_dir = get_company_invoices_dir()
+            path = os.path.abspath(os.path.join(inv_dir, f"{return_no}.pdf"))
             generate_sales_return_pdf(pdf_data, path)
 
             QMessageBox.information(self, "Success", f"Sales return saved successfully!\nPDF generated at:\n{path}")
@@ -1269,8 +1305,9 @@ class SalesReturnHistoryWidget(QWidget):
                 "balance_deducted": ret.balance_deducted
             }
 
-            os.makedirs("invoices", exist_ok=True)
-            path = os.path.abspath(f"invoices/{ret.return_number}.pdf")
+            from database import get_company_invoices_dir
+            inv_dir = get_company_invoices_dir()
+            path = os.path.abspath(os.path.join(inv_dir, f"{ret.return_number}.pdf"))
             generate_sales_return_pdf(pdf_data, path)
 
             QMessageBox.information(self, "Success", f"Sales return PDF generated at:\n{path}")
@@ -1300,6 +1337,13 @@ class SalesReturnHistoryWidget(QWidget):
                 QMessageBox.warning(self, "Error", "Return record not found.")
                 return
 
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(ret.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                return
+
             # Check if reverting any item would cause negative stock
             required_revert = {}
             for item in ret.items:
@@ -1321,6 +1365,14 @@ class SalesReturnHistoryWidget(QWidget):
             # Revert stock additions
             for item in ret.items:
                 prod = session.query(Product).get(item.product_id)
+                if sn_val:
+                    from models import ProductSerial
+                    for raw_sn in [s.strip() for s in str(sn_val).replace(";", ",").split(",") if s.strip()]:
+                        ps = session.query(ProductSerial).filter_by(serial_no=raw_sn).first()
+                        if ps:
+                            ps.status = "InStock"
+                            ps.sales_id = None
+
                 if prod:
                     b_qty = item.base_qty if item.base_qty is not None else item.qty
                     prod.stock_qty -= b_qty # deduct stock since return is cancelled
@@ -1344,7 +1396,11 @@ class SalesReturnHistoryWidget(QWidget):
                     bank.balance += tx.amount # Revert bank deduction
                 session.delete(tx)
 
+            r_id = ret.id
+            r_no = ret.return_number
+            delete_journal_voucher(session, "sales_return", r_id)
             session.delete(ret)
+            record_audit_log(session, "DELETE_SALES_RETURN", "SalesReturnMaster", entity_id=r_id, summary=f"Deleted Credit Note {r_no}")
             session.commit()
 
             QMessageBox.information(self, "Success", "Return record deleted and stock/ledger reverted successfully.")

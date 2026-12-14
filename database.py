@@ -6,7 +6,16 @@ import re
 import sqlite3
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, scoped_session
-from models import Base, User, BankAccount, CashTransaction, BankTransaction, Setting, Category, FundTransfer, DirectTransaction, MoneyTransfer, SalesReturnMaster, SalesReturnItem, PurchaseReturnMaster, PurchaseReturnItem, Product, Brand, ProductModel, Unit, ExpenseCategory, Expense, Staff, StaffAttendance, StaffSalaryPayment, ExistingStockMaster, ExistingStockItem, PurchaseOrderMaster, PurchaseOrderItem, Godown, GodownStock, GodownTransfer, GodownTransferItem
+from models import (
+    Base, User, BankAccount, CashTransaction, BankTransaction, Setting, Category,
+    FundTransfer, DirectTransaction, MoneyTransfer, SalesReturnMaster, SalesReturnItem,
+    PurchaseReturnMaster, PurchaseReturnItem, Product, Brand, ProductModel, Unit,
+    ExpenseCategory, Expense, Staff, StaffAttendance, StaffSalaryPayment,
+    ExistingStockMaster, ExistingStockItem, PurchaseOrderMaster, PurchaseOrderItem,
+    Godown, GodownStock, GodownTransfer, GodownTransferItem,
+    Account, JournalEntry, JournalLine, AuditLog, ProductSerial,
+    StockAdjustment, StockAdjustmentItem, QuotationMaster, QuotationItem
+)
 
 COMPANIES_FILE = "companies.json"
 COMPANIES_DIR = "companies"
@@ -104,6 +113,22 @@ def get_active_db_path() -> str:
         if not parent or not os.path.exists(parent):
             return DEFAULT_DB_PATH
     return db_path
+
+
+def get_company_invoices_dir() -> str:
+    """Return company-scoped invoice output folder (keeps 'invoices' for default company)."""
+    comp_id = get_active_company().get("id", "default")
+    path = "invoices" if comp_id == "default" else os.path.join("invoices", comp_id)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def get_company_backups_dir() -> str:
+    """Return company-scoped backup output folder (keeps 'backups' for default company)."""
+    comp_id = get_active_company().get("id", "default")
+    path = "backups" if comp_id == "default" else os.path.join("backups", comp_id)
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 DATABASE_URL = _sqlite_url(get_active_db_path())
@@ -473,6 +498,84 @@ def adjust_godown_stock(session, godown_id: int, product_id: int, delta_qty: flo
     return gs
 
 
+def _next_prefixed_number(rows, prefix: str, start: int = 1001) -> str:
+    max_num = start - 1
+    for (val,) in rows:
+        if val:
+            m = re.search(r'(\d+)$', str(val).strip())
+            if m:
+                try:
+                    max_num = max(max_num, int(m.group(1)))
+                except ValueError:
+                    pass
+    return f"{prefix}{max_num + 1}"
+
+
+def generate_next_journal_number(session) -> str:
+    return _next_prefixed_number(session.query(JournalEntry.entry_number).all(), "JV-")
+
+
+def generate_next_adjustment_number(session) -> str:
+    return _next_prefixed_number(session.query(StockAdjustment.adjustment_number).all(), "ADJ-")
+
+
+def generate_next_quotation_number(session, doc_type: str = "Quotation") -> str:
+    prefix_map = {
+        "Quotation": "QT-",
+        "Proforma Invoice": "PI-",
+        "Delivery Challan": "DC-",
+    }
+    prefix = prefix_map.get(doc_type, "QT-")
+    rows = session.query(QuotationMaster.doc_number).filter(QuotationMaster.doc_number.like(f"{prefix}%")).all()
+    return _next_prefixed_number(rows, prefix)
+
+
+def get_accounting_lock_date(session=None):
+    """Return locked-through date (datetime.date) if configured, else None."""
+    own = session is None
+    sess = Session() if own else session
+    try:
+        row = sess.query(Setting).filter_by(key='accounting_lock_date').first()
+        if row and row.value and row.value.strip():
+            return datetime.date.fromisoformat(row.value.strip()[:10])
+    except Exception:
+        pass
+    finally:
+        if own:
+            sess.close()
+    return None
+
+
+def validate_period_open(tx_date, session=None):
+    """Return (is_open: bool, message: str) indicating whether tx_date is after the accounting lock date."""
+    if tx_date is None:
+        return True, ""
+    if isinstance(tx_date, datetime.datetime):
+        tx_date = tx_date.date()
+    lock_dt = get_accounting_lock_date(session)
+    if lock_dt and tx_date <= lock_dt:
+        return False, (
+            f"Accounting period is locked through {lock_dt.strftime('%Y-%m-%d')}. "
+            f"Transactions on or before that date cannot be created, edited, or deleted."
+        )
+    return True, ""
+
+
+def record_audit_log(session, action: str, entity_type: str, entity_id=None, summary: str = "", username: str = "system", user_id=None):
+    """Record an immutable audit entry inside the active session (non-fatal)."""
+    try:
+        session.add(AuditLog(
+            user_id=user_id,
+            username=username or "system",
+            action=action,
+            entity_type=entity_type,
+            entity_id=str(entity_id) if entity_id is not None else None,
+            summary=summary,
+        ))
+    except Exception as e:
+        print(f"Audit log notice: {e}")
+
+
 def init_db():
     Base.metadata.create_all(engine)
     
@@ -600,7 +703,6 @@ def init_db():
             conn.execute(text("ALTER TABLE payments ADD COLUMN job_id INTEGER REFERENCES service_jobs(id)"))
         # Backfill existing service payments for jobs with paid_amount > 0
         try:
-            import datetime
             from models import ServiceJob, Payment, Customer
             s = Session()
             jobs_with_pay = s.query(ServiceJob).filter(ServiceJob.paid_amount > 0).all()
@@ -748,6 +850,52 @@ def init_db():
         if 'godown_id' not in cols:
             with engine.begin() as conn:
                 conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN godown_id INTEGER REFERENCES godowns(id)"))
+
+    # Enterprise migrations: Customer credit controls, Purchase tax_mode/round_off, Service GST, Return GST headers
+    cust_cols = [c['name'] for c in inspector.get_columns('customers')]
+    with engine.begin() as conn:
+        if 'credit_limit' not in cust_cols:
+            conn.execute(text("ALTER TABLE customers ADD COLUMN credit_limit REAL DEFAULT 0.0"))
+        if 'credit_days' not in cust_cols:
+            conn.execute(text("ALTER TABLE customers ADD COLUMN credit_days INTEGER DEFAULT 0"))
+
+    pur_cols_m = [c['name'] for c in inspector.get_columns('purchase_master')]
+    with engine.begin() as conn:
+        if 'tax_mode' not in pur_cols_m:
+            conn.execute(text("ALTER TABLE purchase_master ADD COLUMN tax_mode TEXT DEFAULT 'exclusive'"))
+        if 'round_off' not in pur_cols_m:
+            conn.execute(text("ALTER TABLE purchase_master ADD COLUMN round_off REAL DEFAULT 0.0"))
+
+    srv_cols_m = [c['name'] for c in inspector.get_columns('service_jobs')]
+    with engine.begin() as conn:
+        if 'gst_enabled' not in srv_cols_m:
+            conn.execute(text("ALTER TABLE service_jobs ADD COLUMN gst_enabled INTEGER DEFAULT 0"))
+        if 'gst_rate' not in srv_cols_m:
+            conn.execute(text("ALTER TABLE service_jobs ADD COLUMN gst_rate REAL DEFAULT 0.0"))
+        if 'sac_code' not in srv_cols_m:
+            conn.execute(text("ALTER TABLE service_jobs ADD COLUMN sac_code TEXT"))
+        if 'taxable_amount' not in srv_cols_m:
+            conn.execute(text("ALTER TABLE service_jobs ADD COLUMN taxable_amount REAL DEFAULT 0.0"))
+        if 'total_gst' not in srv_cols_m:
+            conn.execute(text("ALTER TABLE service_jobs ADD COLUMN total_gst REAL DEFAULT 0.0"))
+
+    for ret_tbl in ('sales_return_master', 'purchase_return_master'):
+        r_cols = [c['name'] for c in inspector.get_columns(ret_tbl)]
+        with engine.begin() as conn:
+            if 'gst_enabled' not in r_cols:
+                conn.execute(text(f"ALTER TABLE {ret_tbl} ADD COLUMN gst_enabled INTEGER DEFAULT 0"))
+            if 'gst_type' not in r_cols:
+                conn.execute(text(f"ALTER TABLE {ret_tbl} ADD COLUMN gst_type TEXT DEFAULT 'CGST+SGST'"))
+            if 'taxable_amount' not in r_cols:
+                conn.execute(text(f"ALTER TABLE {ret_tbl} ADD COLUMN taxable_amount REAL DEFAULT 0.0"))
+            if 'total_cgst' not in r_cols:
+                conn.execute(text(f"ALTER TABLE {ret_tbl} ADD COLUMN total_cgst REAL DEFAULT 0.0"))
+            if 'total_sgst' not in r_cols:
+                conn.execute(text(f"ALTER TABLE {ret_tbl} ADD COLUMN total_sgst REAL DEFAULT 0.0"))
+            if 'total_igst' not in r_cols:
+                conn.execute(text(f"ALTER TABLE {ret_tbl} ADD COLUMN total_igst REAL DEFAULT 0.0"))
+            if 'total_gst' not in r_cols:
+                conn.execute(text(f"ALTER TABLE {ret_tbl} ADD COLUMN total_gst REAL DEFAULT 0.0"))
 
     session = Session()
     try:
@@ -983,9 +1131,21 @@ def init_db():
                 ))
                 session.commit()
 
-        # 11. Godowns are optional secondary storage locations.
-        # Main Shop is the default receiving and dispatch location (godown_id=None).
-        # Existing and new stock defaults to Main Shop unless an optional godown is selected.
+        # 11. Seed standard Chart of Accounts & Fiscal Year settings if empty
+        from utils.accounting import ensure_default_accounts
+        ensure_default_accounts(session)
+        today = datetime.date.today()
+        fy_start_year = today.year if today.month >= 4 else today.year - 1
+        fy_defaults = {
+            'fy_start_date': f"{fy_start_year}-04-01",
+            'fy_end_date': f"{fy_start_year + 1}-03-31",
+            'accounting_lock_date': '',
+            'auto_backup_on_exit': 'true',
+        }
+        for fk, fv in fy_defaults.items():
+            if not session.query(Setting).filter_by(key=fk).first():
+                session.add(Setting(key=fk, value=fv))
+
         session.commit()
     except Exception as e:
         session.rollback()

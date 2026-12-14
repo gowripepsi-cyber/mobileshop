@@ -224,6 +224,11 @@ class ExpenseDialog(QDialog):
 
         qdate = self.date_input.date()
         exp_date = datetime.date(qdate.year(), qdate.month(), qdate.day())
+        from database import validate_period_open
+        ok_p, msg_p = validate_period_open(exp_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
         payee = self.payee_input.text().strip()
         ref_no = self.ref_input.text().strip()
         desc = self.desc_input.toPlainText().strip()
@@ -307,6 +312,17 @@ class ExpenseDialog(QDialog):
                         source_id=exp.id,
                         description=txn_desc
                     ))
+
+            from database import record_audit_log
+            from utils.accounting import post_expense_voucher
+            post_expense_voucher(session, exp)
+            record_audit_log(
+                session,
+                "UPDATE_EXPENSE" if self.expense_id else "CREATE_EXPENSE",
+                "Expense",
+                entity_id=exp.id,
+                summary=f"Expense {exp.voucher_number}: ₹{amount:.2f} [{cat_name}]",
+            )
 
             session.commit()
             self.accept()
@@ -535,11 +551,21 @@ class ExpensesView(QWidget):
         if confirm == QMessageBox.Yes:
             session = Session()
             try:
+                from database import validate_period_open, record_audit_log
+                from utils.accounting import delete_journal_voucher
+                exp_obj = session.query(Expense).get(expense_id)
+                if exp_obj:
+                    ok_p, msg_p = validate_period_open(exp_obj.date, session=session)
+                    if not ok_p:
+                        QMessageBox.warning(self, "Period Locked", msg_p)
+                        return
                 # Reverse Cash & Bank transactions
                 session.query(CashTransaction).filter_by(source_type='expense', source_id=expense_id).delete()
                 session.query(BankTransaction).filter_by(source_type='expense', source_id=expense_id).delete()
+                delete_journal_voucher(session, "expense", expense_id)
                 # Delete Expense
                 session.query(Expense).filter_by(id=expense_id).delete()
+                record_audit_log(session, "DELETE_EXPENSE", "Expense", entity_id=expense_id, summary=f"Deleted Expense #{expense_id}")
                 session.commit()
                 self.load_data()
             except Exception as e:

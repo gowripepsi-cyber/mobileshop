@@ -1264,6 +1264,20 @@ class ProductsView(QWidget):
         self.units_btn.clicked.connect(self.open_units)
         top_bar.addWidget(self.units_btn, 1)
 
+        self.barcode_btn = QPushButton("🏷️ Barcodes")
+        self.barcode_btn.setToolTip("Print Code128 Barcode Label Sheet for selected/filtered products")
+        self.barcode_btn.setProperty("class", "btn-secondary")
+        self.barcode_btn.setFixedHeight(38)
+        self.barcode_btn.clicked.connect(self.print_barcode_labels)
+        top_bar.addWidget(self.barcode_btn, 1)
+
+        self.serials_btn = QPushButton("🔢 Serials")
+        self.serials_btn.setToolTip("Inspect tracked Serial / IMEI pool for selected product")
+        self.serials_btn.setProperty("class", "btn-secondary")
+        self.serials_btn.setFixedHeight(38)
+        self.serials_btn.clicked.connect(self.view_serial_pool)
+        top_bar.addWidget(self.serials_btn, 1)
+
         layout.addLayout(top_bar)
 
         # Table
@@ -1451,3 +1465,71 @@ class ProductsView(QWidget):
                 QMessageBox.critical(self, "Error", f"Could not delete product (it may be linked to purchases or sales): {e}")
             finally:
                 session.close()
+
+    def print_barcode_labels(self):
+        import os
+        from PySide6.QtWidgets import QInputDialog
+        from database import get_company_invoices_dir
+        from models import Setting
+        from utils.pdf_generator import generate_barcode_labels_pdf
+
+        prod_id = self.get_selected_product_id()
+        if prod_id is None:
+            QMessageBox.information(self, "Select Product", "Please select a product row to print barcode labels.")
+            return
+
+        qty, ok = QInputDialog.getInt(self, "Barcode Label Copies", "Number of labels to print:", 6, 1, 120, 1)
+        if not ok:
+            return
+
+        session = Session()
+        try:
+            prod = session.query(Product).get(prod_id)
+            if not prod:
+                return
+            shop_row = session.query(Setting).filter_by(key="shop_name").first()
+            shop_info = {"shop_name": shop_row.value if shop_row else "Shop"}
+            code_val = prod.product_code or f"P{prod.id:05d}"
+            out_dir = get_company_invoices_dir()
+            out_path = os.path.abspath(os.path.join(out_dir, f"barcodes_{prod.id}.pdf"))
+            generate_barcode_labels_pdf([{
+                "code": code_val,
+                "name": prod.name,
+                "price": float(prod.selling_price or 0.0),
+                "qty": qty,
+            }], shop_info, out_path)
+            QMessageBox.information(self, "Barcodes Ready", f"Barcode label sheet generated at:\n{out_path}")
+            try:
+                os.startfile(out_path)
+            except Exception:
+                pass
+        finally:
+            session.close()
+
+    def view_serial_pool(self):
+        from models import ProductSerial
+        prod_id = self.get_selected_product_id()
+        if prod_id is None:
+            QMessageBox.information(self, "Select Product", "Please select a product row to view tracked serials.")
+            return
+        session = Session()
+        try:
+            prod = session.query(Product).get(prod_id)
+            serials = session.query(ProductSerial).filter_by(product_id=prod_id).order_by(ProductSerial.id.desc()).limit(200).all()
+            dlg = QDialog(self)
+            dlg.setWindowTitle(f"Serial / IMEI Pool — {prod.name if prod else ''}")
+            dlg.setMinimumSize(560, 400)
+            v = QVBoxLayout(dlg)
+            tbl = QTableWidget(len(serials), 4)
+            tbl.setHorizontalHeaderLabels(["Serial / IMEI", "Status", "Purchase ID", "Sales ID"])
+            tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+            tbl.verticalHeader().setVisible(False)
+            for i, s in enumerate(serials):
+                tbl.setItem(i, 0, QTableWidgetItem(s.serial_no))
+                tbl.setItem(i, 1, QTableWidgetItem(s.status))
+                tbl.setItem(i, 2, QTableWidgetItem(str(s.purchase_id or "-")))
+                tbl.setItem(i, 3, QTableWidgetItem(str(s.sales_id or "-")))
+            v.addWidget(tbl)
+            dlg.exec()
+        finally:
+            session.close()

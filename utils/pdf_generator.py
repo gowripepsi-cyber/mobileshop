@@ -1135,6 +1135,21 @@ def generate_service_pdf(service_data, file_path):
             Paragraph(f"Rs. {format_inr(total_paid)}", style_bold)
         ])
 
+    if service_data.get('gst_enabled'):
+        taxable_val = float(service_data.get('taxable_amount', 0.0) or 0.0)
+        gst_amt = float(service_data.get('total_gst', 0.0) or 0.0)
+        gst_pct = float(service_data.get('gst_rate', 0.0) or 0.0)
+        sac_txt = f" (SAC: {service_data.get('sac_code')})" if service_data.get('sac_code') else ""
+        summary_data.append([
+            Paragraph("", style_sub),
+            Paragraph(f"Taxable Value{sac_txt}:", style_sub),
+            Paragraph(f"Rs. {format_inr(taxable_val)}", style_sub),
+        ])
+        summary_data.append([
+            Paragraph("", style_sub),
+            Paragraph(f"GST ({gst_pct:g}%):", style_sub),
+            Paragraph(f"Rs. {format_inr(gst_amt)}", style_sub),
+        ])
     summary_data.append([
         Paragraph("", style_sub),
         Paragraph("Balance Due:", style_bold),
@@ -2877,3 +2892,345 @@ def generate_purchase_order_pdf(po_data, file_path):
         canvas.restoreState()
 
     doc.build(story, onFirstPage=add_page_number, onLaterPages=add_page_number)
+
+
+
+# ---------------------------------------------------------------------------
+# Enterprise PDF Generators: 80mm Thermal POS, Quotation/Challan, Barcodes, Financial Statements
+# ---------------------------------------------------------------------------
+
+def generate_thermal_sales_pdf(invoice_data, items_data, shop_info, output_path):
+    """Generate an 80mm Thermal POS receipt PDF."""
+    import os
+    from reportlab.lib.units import mm
+    from reportlab.lib import colors
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+
+    out_dir = os.path.dirname(output_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    width = 80 * mm
+    est_height = max(160 * mm, (115 + len(items_data) * 14) * mm)
+
+    doc = SimpleDocTemplate(
+        output_path,
+        pagesize=(width, est_height),
+        leftMargin=4 * mm,
+        rightMargin=4 * mm,
+        topMargin=5 * mm,
+        bottomMargin=5 * mm,
+    )
+
+    s_title = ParagraphStyle("th_title", fontName=FONT_BOLD, fontSize=11, leading=13, alignment=TA_CENTER)
+    s_center = ParagraphStyle("th_center", fontName=FONT_REGULAR, fontSize=7.5, leading=9.5, alignment=TA_CENTER)
+    s_bold = ParagraphStyle("th_bold", fontName=FONT_BOLD, fontSize=8, leading=10, alignment=TA_LEFT)
+    s_reg = ParagraphStyle("th_reg", fontName=FONT_REGULAR, fontSize=7.5, leading=9.5, alignment=TA_LEFT)
+    s_right = ParagraphStyle("th_right", fontName=FONT_REGULAR, fontSize=7.5, leading=9.5, alignment=TA_RIGHT)
+    s_right_b = ParagraphStyle("th_right_b", fontName=FONT_BOLD, fontSize=8.5, leading=10.5, alignment=TA_RIGHT)
+
+    story = []
+    shop_name = (shop_info or {}).get("shop_name", "Shop")
+    story.append(Paragraph(shop_name, s_title))
+    if (shop_info or {}).get("address"):
+        story.append(Paragraph(str(shop_info["address"]), s_center))
+    if (shop_info or {}).get("phone"):
+        story.append(Paragraph(f"Ph: {shop_info['phone']}", s_center))
+    if (shop_info or {}).get("gstin"):
+        story.append(Paragraph(f"GSTIN: {shop_info['gstin']}", s_center))
+
+    story.append(Spacer(1, 2 * mm))
+    title_lbl = "TAX INVOICE (POS)" if invoice_data.get("gst_enabled") else "RETAIL RECEIPT"
+    story.append(Paragraph(title_lbl, s_title))
+    story.append(HRFlowable(width="100%", thickness=0.6, color=colors.black, spaceBefore=2, spaceAfter=2))
+
+    story.append(Paragraph(f"Bill No: <b>{invoice_data.get('invoice_no', '')}</b>", s_reg))
+    story.append(Paragraph(f"Date: {invoice_data.get('date', '')}", s_reg))
+    story.append(Paragraph(f"Customer: {invoice_data.get('customer_name', 'Walk-in Cash')}", s_reg))
+    if invoice_data.get("customer_phone"):
+        story.append(Paragraph(f"Mobile: {invoice_data['customer_phone']}", s_reg))
+    story.append(HRFlowable(width="100%", thickness=0.6, color=colors.black, spaceBefore=2, spaceAfter=2))
+
+    col_w = [34 * mm, 9 * mm, 13 * mm, 16 * mm]
+    tbl_data = [[
+        Paragraph("<b>Item</b>", s_reg),
+        Paragraph("<b>Qty</b>", s_right),
+        Paragraph("<b>Rate</b>", s_right),
+        Paragraph("<b>Amt</b>", s_right),
+    ]]
+    for it in items_data:
+        name = str(it.get("product_name", ""))
+        sn = it.get("serial_no") or ""
+        if sn:
+            name = f"{name}<br/><font size='6.5'>SN: {sn}</font>"
+        qty = float(it.get("quantity", 0) or 0)
+        rate = float(it.get("unit_price", 0) or 0)
+        tot = float(it.get("total_price", 0) or 0)
+        tbl_data.append([
+            Paragraph(name, s_reg),
+            Paragraph(f"{qty:g}", s_right),
+            Paragraph(format_inr(rate), s_right),
+            Paragraph(format_inr(tot), s_right),
+        ])
+
+    tbl = Table(tbl_data, colWidths=col_w, repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 1),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1),
+        ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+        ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.black),
+    ]))
+    story.append(tbl)
+    story.append(HRFlowable(width="100%", thickness=0.6, color=colors.black, spaceBefore=2, spaceAfter=2))
+
+    sum_rows = []
+    if invoice_data.get("gst_enabled"):
+        sum_rows.append([Paragraph("Taxable Value", s_reg), Paragraph(format_inr(invoice_data.get("taxable_amount", 0)), s_right)])
+        if float(invoice_data.get("total_igst", 0) or 0) > 0:
+            sum_rows.append([Paragraph("IGST", s_reg), Paragraph(format_inr(invoice_data.get("total_igst", 0)), s_right)])
+        else:
+            sum_rows.append([Paragraph("CGST", s_reg), Paragraph(format_inr(invoice_data.get("total_cgst", 0)), s_right)])
+            sum_rows.append([Paragraph("SGST", s_reg), Paragraph(format_inr(invoice_data.get("total_sgst", 0)), s_right)])
+    disc = float(invoice_data.get("discount", 0) or 0)
+    if disc > 0:
+        sum_rows.append([Paragraph("Discount", s_reg), Paragraph(f"-{format_inr(disc)}", s_right)])
+    ro = float(invoice_data.get("round_off", 0) or 0)
+    if abs(ro) >= 0.005:
+        sum_rows.append([Paragraph("Round Off", s_reg), Paragraph(f"{ro:+.2f}", s_right)])
+
+    sum_rows.append([Paragraph("GRAND TOTAL", s_bold), Paragraph(f"Rs. {format_inr(invoice_data.get('total_amount', 0))}", s_right_b)])
+    sum_rows.append([Paragraph("Paid", s_reg), Paragraph(f"Rs. {format_inr(invoice_data.get('paid_amount', 0))}", s_right)])
+    bal = float(invoice_data.get("balance", 0) or 0)
+    if bal > 0.005:
+        sum_rows.append([Paragraph("Balance Due", s_bold), Paragraph(f"Rs. {format_inr(bal)}", s_right_b)])
+
+    stbl = Table(sum_rows, colWidths=[38 * mm, 34 * mm])
+    stbl.setStyle(TableStyle([
+        ("LEFTPADDING", (0, 0), (-1, -1), 1),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1),
+        ("TOPPADDING", (0, 0), (-1, -1), 1),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+    ]))
+    story.append(stbl)
+    story.append(HRFlowable(width="100%", thickness=0.6, color=colors.black, spaceBefore=3, spaceAfter=3))
+    story.append(Paragraph("Thank you for your business!", s_center))
+
+    doc.build(story)
+
+
+def generate_quotation_pdf(doc_data, items_data, shop_info, output_path):
+    """Generate an A4 Quotation / Proforma Invoice / Delivery Challan PDF."""
+    import os
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib import colors
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.enums import TA_LEFT, TA_RIGHT, TA_CENTER
+
+    out_dir = os.path.dirname(output_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    doc = SimpleDocTemplate(output_path, pagesize=A4, leftMargin=14 * mm, rightMargin=14 * mm, topMargin=14 * mm, bottomMargin=14 * mm)
+    s_h1 = ParagraphStyle("qh1", fontName=FONT_BOLD, fontSize=15, leading=18, textColor=colors.HexColor("#0f172a"))
+    s_h2 = ParagraphStyle("qh2", fontName=FONT_BOLD, fontSize=12, leading=15, alignment=TA_RIGHT, textColor=colors.HexColor("#1e40af"))
+    s_lbl = ParagraphStyle("qlbl", fontName=FONT_BOLD, fontSize=8.5, leading=11, textColor=colors.HexColor("#334155"))
+    s_txt = ParagraphStyle("qtxt", fontName=FONT_REGULAR, fontSize=8.5, leading=11, textColor=colors.HexColor("#0f172a"))
+    s_r = ParagraphStyle("qr", fontName=FONT_REGULAR, fontSize=8.5, leading=11, alignment=TA_RIGHT)
+    s_rb = ParagraphStyle("qrb", fontName=FONT_BOLD, fontSize=9, leading=12, alignment=TA_RIGHT)
+
+    doc_type = (doc_data.get("doc_type") or "QUOTATION").upper()
+    story = []
+
+    shop_lines = f"<b>{(shop_info or {}).get('shop_name', 'Shop')}</b><br/>{(shop_info or {}).get('address', '')}"
+    if (shop_info or {}).get("phone"):
+        shop_lines += f"<br/>Phone: {shop_info['phone']}"
+    if (shop_info or {}).get("gstin"):
+        shop_lines += f"<br/>GSTIN: {shop_info['gstin']}"
+
+    meta_lines = (
+        f"<b>No:</b> {doc_data.get('quotation_no', '')}<br/>"
+        f"<b>Date:</b> {doc_data.get('date', '')}<br/>"
+        f"<b>Valid Until:</b> {doc_data.get('valid_until', '-')}<br/>"
+        f"<b>Status:</b> {doc_data.get('status', 'Open')}"
+    )
+
+    hdr = Table([[Paragraph(shop_lines, s_txt), Paragraph(f"<b>{doc_type}</b><br/>{meta_lines}", s_h2)]], colWidths=[105 * mm, 77 * mm])
+    hdr.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
+    story.append(hdr)
+
+    cust_box = Table([[
+        Paragraph(f"<b>To / Party:</b><br/>{doc_data.get('customer_name', '')}<br/>Ph: {doc_data.get('customer_phone', '-')}", s_txt),
+        Paragraph(f"<b>Notes / Terms:</b><br/>{doc_data.get('notes', '') or 'Standard terms & conditions apply.'}", s_txt),
+    ]], colWidths=[91 * mm, 91 * mm])
+    cust_box.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#cbd5e1")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#e2e8f0")),
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f8fafc")),
+        ("PADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(cust_box)
+    story.append(Spacer(1, 5 * mm))
+
+    tbl_data = [[
+        Paragraph("<b>#</b>", s_lbl),
+        Paragraph("<b>Description</b>", s_lbl),
+        Paragraph("<b>HSN</b>", s_lbl),
+        Paragraph("<b>Qty</b>", s_r),
+        Paragraph("<b>Rate</b>", s_r),
+        Paragraph("<b>GST%</b>", s_r),
+        Paragraph("<b>Amount</b>", s_r),
+    ]]
+    for idx, it in enumerate(items_data, 1):
+        tbl_data.append([
+            Paragraph(str(idx), s_txt),
+            Paragraph(str(it.get("product_name", "")), s_txt),
+            Paragraph(str(it.get("hsn_code", "") or "-"), s_txt),
+            Paragraph(f"{float(it.get('quantity', 0) or 0):g} {it.get('unit', '')}".strip(), s_r),
+            Paragraph(format_inr(it.get("unit_price", 0)), s_r),
+            Paragraph(f"{float(it.get('gst_rate', 0) or 0):g}%", s_r),
+            Paragraph(format_inr(it.get("total_price", 0)), s_r),
+        ])
+
+    tbl = Table(tbl_data, colWidths=[10 * mm, 70 * mm, 20 * mm, 22 * mm, 22 * mm, 14 * mm, 24 * mm], repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e2e8f0")),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(tbl)
+    story.append(Spacer(1, 4 * mm))
+
+    sum_tbl = Table([
+        [Paragraph("", s_txt), Paragraph("Taxable Amount:", s_r), Paragraph(f"Rs. {format_inr(doc_data.get('taxable_amount', 0))}", s_r)],
+        [Paragraph("", s_txt), Paragraph("Total GST:", s_r), Paragraph(f"Rs. {format_inr(doc_data.get('total_gst', 0))}", s_r)],
+        [Paragraph("", s_txt), Paragraph("Discount:", s_r), Paragraph(f"Rs. {format_inr(doc_data.get('discount', 0))}", s_r)],
+        [Paragraph("", s_txt), Paragraph("<b>Grand Total:</b>", s_rb), Paragraph(f"<b>Rs. {format_inr(doc_data.get('total_amount', 0))}</b>", s_rb)],
+    ], colWidths=[100 * mm, 42 * mm, 40 * mm])
+    sum_tbl.setStyle(TableStyle([("PADDING", (0, 0), (-1, -1), 3), ("LINEABOVE", (1, 3), (2, 3), 0.8, colors.HexColor("#0f172a"))]))
+    story.append(sum_tbl)
+    story.append(Spacer(1, 14 * mm))
+    story.append(Paragraph(f"For {(shop_info or {}).get('shop_name', 'Authorized Signatory')}", ParagraphStyle("qsig", fontName=FONT_BOLD, fontSize=9, alignment=TA_RIGHT)))
+
+    doc.build(story)
+
+
+def generate_barcode_labels_pdf(items_data, shop_info, output_path):
+    """Generate an A4 sheet of Code128 product barcode labels (3 cols x 8 rows per page)."""
+    import os
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib import colors
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.graphics.barcode import code128
+
+    out_dir = os.path.dirname(output_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    doc = SimpleDocTemplate(output_path, pagesize=A4, leftMargin=8 * mm, rightMargin=8 * mm, topMargin=10 * mm, bottomMargin=10 * mm)
+    s_shop = ParagraphStyle("bc_s", fontName=FONT_BOLD, fontSize=7, leading=8.5, alignment=TA_CENTER)
+    s_name = ParagraphStyle("bc_n", fontName=FONT_REGULAR, fontSize=7.5, leading=9, alignment=TA_CENTER)
+    s_price = ParagraphStyle("bc_p", fontName=FONT_BOLD, fontSize=8.5, leading=10, alignment=TA_CENTER)
+
+    labels = []
+    shop_name = (shop_info or {}).get("shop_name", "")
+    for it in items_data:
+        qty = max(1, int(float(it.get("qty", 1) or 1)))
+        code_val = str(it.get("code") or it.get("id") or "000001").strip()
+        pname = str(it.get("name", ""))[:32]
+        price = float(it.get("price", 0) or 0)
+        for _ in range(qty):
+            bc = code128.Code128(code_val, barHeight=9 * mm, barWidth=0.75)
+            cell_tbl = Table([
+                [Paragraph(shop_name[:28], s_shop)],
+                [Paragraph(pname, s_name)],
+                [bc],
+                [Paragraph(f"{code_val}  |  MRP: Rs. {format_inr(price)}", s_price)],
+            ], colWidths=[60 * mm])
+            cell_tbl.setStyle(TableStyle([
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+            ]))
+            labels.append(cell_tbl)
+
+    if not labels:
+        labels.append(Paragraph("No barcode labels selected", s_name))
+
+    rows = []
+    for i in range(0, len(labels), 3):
+        chunk = labels[i:i + 3]
+        while len(chunk) < 3:
+            chunk.append("")
+        rows.append(chunk)
+
+    sheet = Table(rows, colWidths=[64 * mm, 64 * mm, 64 * mm])
+    sheet.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#cbd5e1")),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]))
+    doc.build([sheet])
+
+
+def generate_financial_statement_pdf(title, subtitle, headers, rows, shop_info, output_path, summary_lines=None):
+    """Generate a formatted A4 financial statement PDF (Trial Balance, P&L, Balance Sheet, Ageing, Audit Log)."""
+    import os
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.units import mm
+    from reportlab.lib import colors
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib.styles import ParagraphStyle
+
+    out_dir = os.path.dirname(output_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    page_sz = landscape(A4) if len(headers) >= 6 else A4
+    doc = SimpleDocTemplate(output_path, pagesize=page_sz, leftMargin=12 * mm, rightMargin=12 * mm, topMargin=12 * mm, bottomMargin=12 * mm)
+
+    s_title = ParagraphStyle("fs_t", fontName=FONT_BOLD, fontSize=14, leading=17, textColor=colors.HexColor("#0f172a"))
+    s_sub = ParagraphStyle("fs_s", fontName=FONT_REGULAR, fontSize=9, leading=12, textColor=colors.HexColor("#475569"))
+    s_hdr = ParagraphStyle("fs_h", fontName=FONT_BOLD, fontSize=8.5, leading=10.5, textColor=colors.white)
+    s_cell = ParagraphStyle("fs_c", fontName=FONT_REGULAR, fontSize=8, leading=10, textColor=colors.HexColor("#0f172a"))
+
+    story = [
+        Paragraph(f"{(shop_info or {}).get('shop_name', 'Shop')} — {title}", s_title),
+        Paragraph(subtitle or "", s_sub),
+        Spacer(1, 4 * mm),
+    ]
+
+    tbl_data = [[Paragraph(str(h), s_hdr) for h in headers]]
+    for r in rows:
+        tbl_data.append([Paragraph(str(c if c is not None else ""), s_cell) for c in r])
+
+    avail_w = page_sz[0] - 24 * mm
+    col_w = [avail_w / max(1, len(headers))] * max(1, len(headers))
+    tbl = Table(tbl_data, colWidths=col_w, repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(tbl)
+
+    if summary_lines:
+        story.append(Spacer(1, 4 * mm))
+        for line in summary_lines:
+            story.append(Paragraph(f"<b>{line}</b>", s_cell))
+
+    doc.build(story)

@@ -2924,6 +2924,11 @@ class PaymentsView(QWidget):
 
         date_q = self.c_date.date()
         tx_date = datetime.date(date_q.year(), date_q.month(), date_q.day())
+        from database import validate_period_open
+        ok_p, msg_p = validate_period_open(tx_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
 
         session = Session()
         try:
@@ -2987,6 +2992,11 @@ class PaymentsView(QWidget):
                 bank = session.query(BankAccount).get(bank_id)
                 bank.balance += amount
 
+            from database import record_audit_log
+            from utils.accounting import post_payment_voucher
+            post_payment_voucher(session, payment)
+            record_audit_log(session, "CUSTOMER_COLLECTION", "Payment", entity_id=payment.id, summary=f"Customer Receipt ₹{amount:.2f} ({mode})")
+
             session.commit()
             if s:
                 QMessageBox.information(self, "Success", f"Received ₹{amount:.2f} from customer {cust.name} against invoice {s.invoice_number}.")
@@ -3021,6 +3031,11 @@ class PaymentsView(QWidget):
 
         date_q = self.s_date.date()
         tx_date = datetime.date(date_q.year(), date_q.month(), date_q.day())
+        from database import validate_period_open
+        ok_p, msg_p = validate_period_open(tx_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
 
         session = Session()
         try:
@@ -3079,6 +3094,11 @@ class PaymentsView(QWidget):
                 # Update bank balance
                 bank = session.query(BankAccount).get(bank_id)
                 bank.balance -= amount
+
+            from database import record_audit_log
+            from utils.accounting import post_payment_voucher
+            post_payment_voucher(session, payment)
+            record_audit_log(session, "SUPPLIER_PAYMENT", "Payment", entity_id=payment.id, summary=f"Supplier Payment ₹{amount:.2f} ({mode})")
 
             session.commit()
             if p:
@@ -3221,8 +3241,9 @@ class PaymentsView(QWidget):
                 "remarks": payment.remarks
             }
 
-            os.makedirs("invoices", exist_ok=True)
-            path = os.path.abspath(f"invoices/payment_{payment.id}.pdf")
+            from database import get_company_invoices_dir
+            inv_dir = get_company_invoices_dir()
+            path = os.path.abspath(os.path.join(inv_dir, f"payment_{payment.id}.pdf"))
             generate_payment_pdf(pdf_data, path)
             
             QMessageBox.information(self, "Success", f"Payment PDF generated at:\n{path}")
@@ -3252,6 +3273,14 @@ class PaymentsView(QWidget):
             payment = session.query(Payment).get(payment_id)
             if not payment:
                 QMessageBox.warning(self, "Error", "Payment record not found.")
+                session.close()
+                return
+
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(payment.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
                 session.close()
                 return
                 
@@ -3319,7 +3348,11 @@ class PaymentsView(QWidget):
                 session.delete(tx)
                 
             # 3. Delete Payment
+            p_id = payment.id
+            p_amt = payment.amount
+            delete_journal_voucher(session, "payment", p_id)
             session.delete(payment)
+            record_audit_log(session, "DELETE_PAYMENT", "Payment", entity_id=p_id, summary=f"Deleted Payment #{p_id} ₹{p_amt:.2f}")
             
             session.commit()
             QMessageBox.information(self, "Success", "Payment record deleted and related accounts reverted successfully.")

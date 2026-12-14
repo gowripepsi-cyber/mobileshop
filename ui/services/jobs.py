@@ -874,6 +874,29 @@ class BillingDialog(QDialog):
         self.service_charge_input.setStyleSheet("font-size: 13px; font-weight: bold; padding: 5px;")
         self.service_charge_input.valueChanged.connect(self.recalculate_totals)
         form_layout.addRow("Service Labor Charge (₹) *:", self.service_charge_input)
+
+        gst_row = QHBoxLayout()
+        gst_row.setSpacing(6)
+        self.gst_enabled_check = QCheckBox("Apply GST")
+        self.gst_enabled_check.setChecked(bool(getattr(self.job, "gst_enabled", False)))
+        self.gst_enabled_check.stateChanged.connect(self.recalculate_totals)
+        self.gst_rate_combo = QComboBox()
+        self.gst_rate_combo.addItems(["18%", "12%", "5%", "28%", "0%"])
+        saved_g = float(getattr(self.job, "gst_rate", 18.0) or 18.0)
+        g_txt = f"{saved_g:g}%"
+        if self.gst_rate_combo.findText(g_txt) >= 0:
+            self.gst_rate_combo.setCurrentText(g_txt)
+        self.gst_rate_combo.currentTextChanged.connect(self.recalculate_totals)
+        self.sac_code_input = QLineEdit()
+        self.sac_code_input.setPlaceholderText("SAC e.g. 998713")
+        self.sac_code_input.setMaximumWidth(120)
+        self.sac_code_input.setText(getattr(self.job, "sac_code", "") or "")
+        gst_row.addWidget(self.gst_enabled_check)
+        gst_row.addWidget(self.gst_rate_combo)
+        gst_row.addWidget(self.sac_code_input)
+        gst_row.addStretch()
+        form_layout.addRow("Service GST / SAC:", gst_row)
+
         left_layout.addLayout(form_layout)
 
         # Contractor Payout Card
@@ -1614,13 +1637,24 @@ class BillingDialog(QDialog):
         rem = max(0.0, net_total - already_paid)
         self.paying_now_input.setValue(rem)
 
+    def _current_gst_totals(self, parts_total, service_charge):
+        taxable = round(float(parts_total) + float(service_charge), 2)
+        if hasattr(self, "gst_enabled_check") and self.gst_enabled_check.isChecked():
+            g_rate = float(self.gst_rate_combo.currentText().replace("%", "") or 0.0)
+            total_gst = round(taxable * (g_rate / 100.0), 2)
+            return True, g_rate, (self.sac_code_input.text().strip() or None), taxable, total_gst, round(taxable + total_gst, 2)
+        return False, 0.0, (self.sac_code_input.text().strip() or None if hasattr(self, "sac_code_input") else None), taxable, 0.0, taxable
+
     def recalculate_totals(self):
         parts_total = sum(p["cost"] * p["qty"] for p in self.parts_list)
         self.parts_cost_lbl.setText(f"₹{format_inr(parts_total)}")
 
         service_charge = self.service_charge_input.value()
-        net_total = parts_total + service_charge
-        self.total_lbl.setText(f"₹{format_inr(net_total)}")
+        gst_on, g_rate, _, taxable, total_gst, net_total = self._current_gst_totals(parts_total, service_charge)
+        if gst_on:
+            self.total_lbl.setText(f"₹{format_inr(net_total)} (Taxable ₹{format_inr(taxable)} + GST ₹{format_inr(total_gst)})")
+        else:
+            self.total_lbl.setText(f"₹{format_inr(net_total)}")
 
         # Shop Profit / Earnings breakdown
         if hasattr(self, 'shop_profit_lbl'):
@@ -1751,7 +1785,13 @@ class BillingDialog(QDialog):
     def handle_billing_save(self):
         parts_total = sum(p["cost"] * p["qty"] for p in self.parts_list)
         service_charge = self.service_charge_input.value()
-        net_total = parts_total + service_charge
+        gst_on, g_rate, sac_code, taxable_amt, total_gst, net_total = self._current_gst_totals(parts_total, service_charge)
+
+        from database import validate_period_open
+        ok_period, msg_period = validate_period_open(datetime.date.today())
+        if not ok_period:
+            QMessageBox.warning(self, "Period Locked", msg_period)
+            return
 
         paying_now = self.paying_now_input.value()
         current_rem = max(0.0, net_total - self.total_paid_so_far)
@@ -1941,6 +1981,11 @@ class BillingDialog(QDialog):
 
             # 5. Compute exact totals and balances
             job.service_charge = service_charge
+            job.gst_enabled = gst_on
+            job.gst_rate = g_rate
+            job.sac_code = sac_code
+            job.taxable_amount = taxable_amt
+            job.total_gst = total_gst
             job.total_amount = net_total
             all_payments_sum = session.query(func.sum(Payment.amount)).filter_by(job_id=job.id).scalar() or 0.0
             job.paid_amount = all_payments_sum
@@ -1949,6 +1994,22 @@ class BillingDialog(QDialog):
 
             final_total = float(net_total)
             final_paid = float(all_payments_sum)
+
+            from database import record_audit_log
+            from utils.accounting import post_payment_voucher, post_expense_voucher
+            if getattr(job, 'contractor_expense_id', None) and job.contractor_paid:
+                c_exp = session.query(Expense).get(job.contractor_expense_id)
+                if c_exp:
+                    post_expense_voucher(session, c_exp)
+            if paying_now > 0 and 'p' in locals():
+                post_payment_voucher(session, p)
+            record_audit_log(
+                session,
+                action="BILL_SERVICE",
+                entity_type="ServiceJob",
+                entity_id=job.id,
+                summary=f"Billed Job #{job.job_number}: Total=₹{final_total:.2f}, PaidNow=₹{paying_now:.2f}, GST={gst_on}",
+            )
 
             session.commit()
 
@@ -2945,11 +3006,17 @@ class ServicesView(QWidget):
                 "payments": pdf_payments,
                 "total_amount": job.total_amount,
                 "paid_amount": job.paid_amount,
-                "balance": job.balance
+                "balance": job.balance,
+                "gst_enabled": bool(getattr(job, "gst_enabled", False)),
+                "gst_rate": float(getattr(job, "gst_rate", 0.0) or 0.0),
+                "sac_code": getattr(job, "sac_code", "") or "",
+                "taxable_amount": float(getattr(job, "taxable_amount", 0.0) or job.total_amount or 0.0),
+                "total_gst": float(getattr(job, "total_gst", 0.0) or 0.0),
             }
 
-            os.makedirs("invoices", exist_ok=True)
-            path = os.path.abspath(f"invoices/{job.job_number}.pdf")
+            from database import get_company_invoices_dir
+            inv_dir = get_company_invoices_dir()
+            path = os.path.abspath(os.path.join(inv_dir, f"{job.job_number}.pdf"))
             generate_service_pdf(pdf_data, path)
             
             QMessageBox.information(self, "Success", f"Service Invoice PDF generated at:\n{path}")
@@ -2979,6 +3046,14 @@ class ServicesView(QWidget):
             job = session.query(ServiceJob).filter_by(job_number=job_number).first()
             if not job:
                 QMessageBox.warning(self, "Error", "Job card not found.")
+                session.close()
+                return
+
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(job.created_at.date() if job.created_at else datetime.date.today(), session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
                 session.close()
                 return
                 
@@ -3020,10 +3095,14 @@ class ServicesView(QWidget):
                             if bank:
                                 bank.balance += b_tx.amount
                         session.delete(b_tx)
+                    delete_journal_voucher(session, "expense", exp.id)
                     session.delete(exp)
                 
             # Delete Job Card (cascading deletes parts)
+            j_id = job.id
+            j_no = job.job_number
             session.delete(job)
+            record_audit_log(session, "DELETE_SERVICE", "ServiceJob", entity_id=j_id, summary=f"Deleted Job #{j_no}")
             
             session.commit()
             QMessageBox.information(self, "Success", "Job card deleted and related records reverted successfully.")

@@ -452,7 +452,7 @@ class PurchaseOrderDialog(QDialog):
         h_header.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         h_header.setSectionResizeMode(7, QHeaderView.ResizeToContents)
         h_header.setSectionResizeMode(8, QHeaderView.Fixed)
-        self.history_table.setColumnWidth(8, 240)
+        self.history_table.setColumnWidth(8, 315)
 
         self.history_table.verticalHeader().setVisible(False)
         self.history_table.verticalHeader().setDefaultSectionSize(58)
@@ -1212,6 +1212,14 @@ class PurchaseOrderDialog(QDialog):
             del_btn.clicked.connect(lambda checked, p_id=po.id: self.delete_po_from_history(p_id))
             a_layout.addWidget(del_btn)
 
+            conv_btn = QPushButton("Bill")
+            conv_btn.setToolTip("Convert Purchase Order to Purchase Bill")
+            conv_btn.setFixedSize(56, 26)
+            conv_btn.setStyleSheet(f"QPushButton {{ {btn_base} background-color: #2563eb; color: white; border: 1.5px solid #1d4ed8; }} QPushButton:hover {{ background-color: #1d4ed8; }}")
+            conv_btn.setCursor(Qt.PointingHandCursor)
+            conv_btn.clicked.connect(lambda checked, p_id=po.id: self.convert_po_to_purchase(p_id))
+            a_layout.addWidget(conv_btn)
+
             self.history_table.setCellWidget(row, 8, action_widget)
 
     def view_po_details(self, po_id):
@@ -1371,3 +1379,50 @@ class PurchaseOrderDialog(QDialog):
                 QMessageBox.critical(self, "Error", f"Failed to delete PO: {e}")
             finally:
                 session.close()
+
+    def convert_po_to_purchase(self, po_id):
+        from models import Supplier
+        from database import record_audit_log
+        session = Session()
+        try:
+            po = session.query(PurchaseOrderMaster).filter_by(id=po_id).first()
+            if not po:
+                QMessageBox.warning(self, "Not Found", "Purchase order not found.")
+                return
+            supp_id = None
+            if po.supplier_name:
+                supp = session.query(Supplier).filter_by(name=po.supplier_name).first()
+                if supp:
+                    supp_id = supp.id
+            po_data = {
+                "po_id": po.id,
+                "po_number": po.po_number,
+                "supplier_id": supp_id,
+                "items": [
+                    {
+                        "product_id": it.product_id,
+                        "name": it.item_name,
+                        "qty": float(it.qty or 1.0),
+                        "unit": it.unit or "Pcs",
+                        "rate": float(it.rate or 0.0),
+                    }
+                    for it in po.items if it.product_id
+                ],
+            }
+            if not po_data["items"]:
+                QMessageBox.warning(self, "No Catalog Items", "This PO contains only custom/unlinked items and cannot auto-load inventory SKUs.")
+                return
+            po.status = "Converted"
+            record_audit_log(session, "CONVERT_PO", "PurchaseOrderMaster", entity_id=po.id, summary=f"Converted PO {po.po_number} to Purchase Bill")
+            session.commit()
+        finally:
+            session.close()
+
+        mw = self.parent()
+        while mw is not None and not hasattr(mw, "open_purchase_from_po"):
+            mw = mw.parent()
+        if mw is not None and hasattr(mw, "open_purchase_from_po"):
+            mw.open_purchase_from_po(po_data)
+            self.accept()
+        else:
+            QMessageBox.information(self, "Prepared", "PO marked as Converted. Please open Purchase Entry to finalize.")

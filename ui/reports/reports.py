@@ -55,7 +55,30 @@ class ReportsView(QWidget):
         self.setup_gst_returns_tab()
         self.tabs.addTab(self.gst_tab, "GST Returns (GSTR-1 & 2)")
 
+        # Enterprise Accounting & Governance Tabs
+        from ui.reports.accounting_tabs import (
+            AccountingTab, FinancialStatementsTab, AgeingReportTab, AuditTrailTab
+        )
+        self.accounting_tab = AccountingTab()
+        self.tabs.addTab(self.accounting_tab, "Accounting & Vouchers")
+
+        self.fin_stmt_tab = FinancialStatementsTab()
+        self.tabs.addTab(self.fin_stmt_tab, "Financial Statements")
+
+        self.ageing_tab = AgeingReportTab()
+        self.tabs.addTab(self.ageing_tab, "Receivables/Payables Ageing")
+
+        self.audit_tab = AuditTrailTab()
+        self.tabs.addTab(self.audit_tab, "Audit Trail")
+
+        self.tabs.currentChanged.connect(self._on_enterprise_tab_changed)
+
         layout.addWidget(self.tabs)
+
+    def _on_enterprise_tab_changed(self, idx):
+        w = self.tabs.widget(idx)
+        if w in (self.accounting_tab, self.fin_stmt_tab, self.ageing_tab, self.audit_tab):
+            w.refresh_data()
 
     def setup_ledgers_tab(self):
         layout = QHBoxLayout(self.ledgers_tab)
@@ -1797,6 +1820,16 @@ class ReportsView(QWidget):
         self.gst_export_btn.setProperty("class", "btn-success")
         filter_layout.addWidget(self.gst_export_btn)
 
+        self.gst_json_btn = QPushButton("Export GSTR-1 JSON")
+        self.gst_json_btn.clicked.connect(self.export_gstr1_json)
+        self.gst_json_btn.setProperty("class", "btn-secondary")
+        filter_layout.addWidget(self.gst_json_btn)
+
+        self.eway_json_btn = QPushButton("Export E-Way Bill JSON")
+        self.eway_json_btn.clicked.connect(self.export_eway_json)
+        self.eway_json_btn.setProperty("class", "btn-secondary")
+        filter_layout.addWidget(self.eway_json_btn)
+
         filter_layout.addStretch()
         main_layout.addLayout(filter_layout)
 
@@ -2055,6 +2088,16 @@ class ReportsView(QWidget):
                 self.gstr2_table.setItem(i, 8, QTableWidgetItem(f"{gst:.2f}"))
                 self.gstr2_table.setItem(i, 9, QTableWidgetItem(f"{total_bill:.2f}"))
 
+            # Reconcile GST slabs & totals net of Credit Notes (Sales Returns) & Debit Notes (Purchase Returns)
+            from ui.reports.accounting_tabs import build_gst_compliance_data
+            comp = build_gst_compliance_data(session, from_dt, to_dt)
+            sales_slab_data = comp["sales_slab"]
+            purch_slab_data = comp["purch_slab"]
+            total_taxable_sales = comp["net_s_taxable"]
+            total_output_tax = comp["net_s_gst"]
+            total_taxable_purchases = comp["net_p_taxable"]
+            total_input_tax = comp["net_p_gst"]
+
             # Populate GST Slab Breakdown Table (5 slab rows + 1 total row)
             self.gst_slabs_table.setRowCount(len(slabs) + 1)
             tot_s_taxable = 0.0
@@ -2262,6 +2305,11 @@ class ReportsView(QWidget):
                     purch_slab[r_match]["igst"] += i_igst
                     purch_slab[r_match]["total_gst"] += i_tax
 
+            from ui.reports.accounting_tabs import build_gst_compliance_data
+            comp = build_gst_compliance_data(session, from_dt, to_dt)
+            sales_slab = comp["sales_slab"]
+            purch_slab = comp["purch_slab"]
+
             slab_list = []
             for r in slabs:
                 s_d = sales_slab[r]
@@ -2283,18 +2331,18 @@ class ReportsView(QWidget):
                 })
             df_slabs = pd.DataFrame(slab_list)
 
-            # Consolidated Summary
-            total_taxable_s = sum(x["Taxable Value"] for x in gstr1_list) if gstr1_list else 0.0
-            total_gst_s = sum(x["Total GST"] for x in gstr1_list) if gstr1_list else 0.0
-            total_taxable_p = sum(x["Taxable Value"] for x in gstr2_list) if gstr2_list else 0.0
-            total_gst_p = sum(x["Total GST"] for x in gstr2_list) if gstr2_list else 0.0
+            # Consolidated Summary (Net of Credit & Debit Notes)
+            total_taxable_s = comp["net_s_taxable"]
+            total_gst_s = comp["net_s_gst"]
+            total_taxable_p = comp["net_p_taxable"]
+            total_gst_p = comp["net_p_gst"]
             net_payable = total_gst_s - total_gst_p
 
             summary_data = [
-                {"Metric": "Outward Supplies (Sales) - Taxable Value", "Amount (₹)": total_taxable_s},
-                {"Metric": "Outward Supplies (Sales) - Output GST Liability", "Amount (₹)": total_gst_s},
-                {"Metric": "Inward Supplies (Purchases) - Taxable Value", "Amount (₹)": total_taxable_p},
-                {"Metric": "Inward Supplies (Purchases) - Input GST Credit (ITC)", "Amount (₹)": total_gst_p},
+                {"Metric": "Outward Supplies (Sales Net of Credit Notes) - Taxable Value", "Amount (₹)": total_taxable_s},
+                {"Metric": "Outward Supplies (Sales Net of Credit Notes) - Output GST Liability", "Amount (₹)": total_gst_s},
+                {"Metric": "Inward Supplies (Purchases Net of Debit Notes) - Taxable Value", "Amount (₹)": total_taxable_p},
+                {"Metric": "Inward Supplies (Purchases Net of Debit Notes) - Input GST Credit (ITC)", "Amount (₹)": total_gst_p},
                 {"Metric": "Net Position (Output Tax - ITC)", "Amount (₹)": net_payable}
             ]
             df_summary = pd.DataFrame(summary_data)
@@ -2302,14 +2350,58 @@ class ReportsView(QWidget):
             # Write to Excel Sheets
             with pd.ExcelWriter(file_path, engine='xlsxwriter') as writer:
                 df_summary.to_excel(writer, sheet_name="Consolidated Summary", index=False)
+                pd.DataFrame(comp["gstr3b_rows"]).to_excel(writer, sheet_name="GSTR-3B Summary", index=False)
                 df_slabs.to_excel(writer, sheet_name="GST Slabs (0-28%)", index=False)
                 df_gstr1.to_excel(writer, sheet_name="GSTR-1 (Sales)", index=False)
                 df_gstr2.to_excel(writer, sheet_name="GSTR-2 (Purchases)", index=False)
+                pd.DataFrame(comp["b2b_rows"]).to_excel(writer, sheet_name="GSTR-1 B2B", index=False)
+                pd.DataFrame(comp["b2cl_rows"]).to_excel(writer, sheet_name="GSTR-1 B2CL", index=False)
+                pd.DataFrame(comp["b2cs_rows"]).to_excel(writer, sheet_name="GSTR-1 B2CS", index=False)
+                pd.DataFrame(comp["cdnr_rows"]).to_excel(writer, sheet_name="Credit & Debit Notes", index=False)
+                pd.DataFrame(comp["hsn_rows"]).to_excel(writer, sheet_name="HSN Summary", index=False)
 
             QMessageBox.information(self, "Success", f"GST Excel Return successfully written to:\n{file_path}")
 
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to export GST Excel: {e}")
+        finally:
+            session.close()
+
+    def export_gstr1_json(self):
+        import json
+        file_path, _ = QFileDialog.getSaveFileName(self, "Save GSTR-1 JSON", "GSTR1_Return.json", "JSON Files (*.json)")
+        if not file_path:
+            return
+        session = Session()
+        try:
+            from ui.reports.accounting_tabs import build_gst_compliance_data
+            from_dt = self.gst_from_date.date().toPython()
+            to_dt = self.gst_to_date.date().toPython()
+            comp = build_gst_compliance_data(session, from_dt, to_dt)
+            with open(file_path, "w", encoding="utf-8") as f:
+                json.dump(comp["gstr1_json"], f, indent=2)
+            QMessageBox.information(self, "Success", f"GSTR-1 JSON exported to:\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to export GSTR-1 JSON: {e}")
+        finally:
+            session.close()
+
+    def export_eway_json(self):
+        import json
+        file_path, _ = QFileDialog.getSaveFileName(self, "Save E-Way Bill JSON", "EWayBill_Export.json", "JSON Files (*.json)")
+        if not file_path:
+            return
+        session = Session()
+        try:
+            from ui.reports.accounting_tabs import build_gst_compliance_data
+            from_dt = self.gst_from_date.date().toPython()
+            to_dt = self.gst_to_date.date().toPython()
+            comp = build_gst_compliance_data(session, from_dt, to_dt)
+            with open(file_path, "w", encoding="utf-8") as f:
+                json.dump(comp["eway_json"], f, indent=2)
+            QMessageBox.information(self, "Success", f"E-Way Bill JSON exported to:\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to export E-Way Bill JSON: {e}")
         finally:
             session.close()
 

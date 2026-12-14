@@ -14,6 +14,8 @@ MODULE_CATEGORIES = {
     "Operations & Billing": [
         ("purchase", "Purchase Entry", ["view", "add", "edit", "delete"]),
         ("sales", "Sales Invoice", ["view", "add", "edit", "delete"]),
+        ("quotations", "Quotations & Delivery Challans", ["view", "add", "edit", "delete"]),
+        ("stock_adjustment", "Stock Audit & Reconciliation", ["view", "add"]),
         ("services", "Service Cards (Repair Center)", ["view", "add", "edit", "delete"]),
         ("payments", "Payments Ledger", ["view", "add", "edit", "delete"])
     ],
@@ -24,11 +26,14 @@ MODULE_CATEGORIES = {
         ("staff", "Staff & Payroll Management", ["view", "add", "edit", "delete"])
     ],
     "Analytics": [
-        ("reports", "Reports & Financial Analysis", ["view"])
+        ("reports", "Reports & Financial Analysis", ["view"]),
+        ("accounting", "Double-Entry Accounting & Statements", ["view", "add"]),
+        ("audit_log", "System Audit Trail", ["view"])
     ],
     "System Administration": [
         ("settings", "Access Settings Page", ["view"]),
         ("system_configuration", "Shop Profile & Configuration", ["view", "edit"]),
+        ("company_management", "Multi-Company Switch & Create", ["view", "add", "delete"]),
         ("user_management", "User Management & Roles", ["view", "add", "edit", "delete"]),
         ("backup_restore", "Database Backup & Restore", ["view", "edit"]),
         ("database_maintenance", "System Maintenance & Factory Reset", ["view", "edit"])
@@ -94,8 +99,13 @@ def enforce_ui_permissions(main_window):
         9: [("bank_accounts", "view"), ("payments", "view")],
         10: [("expenses", "view")],
         11: [("staff", "view")],
-        12: [("purchase", "view")]
+        12: [("purchase", "view")],
+        13: [("quotations", "view")],
+        14: [("stock_adjustment", "view")]
     }
+
+    if hasattr(main_window, 'company_btn'):
+        main_window.company_btn.setVisible(is_admin or has_permission(user, "company_management", "view"))
 
     if hasattr(main_window, 'nav_buttons'):
         for idx, btn in main_window.nav_buttons.items():

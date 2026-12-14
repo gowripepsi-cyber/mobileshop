@@ -113,6 +113,7 @@ class SalesView(QWidget):
         self.pdf_copies_combo = QComboBox()
         self.pdf_copies_combo.addItem("Original & Duplicate", "both")
         self.pdf_copies_combo.addItem("Original Only", "original")
+        self.pdf_copies_combo.addItem("80mm Thermal POS", "thermal")
         self.pdf_copies_combo.setStyleSheet("QComboBox { min-height: 26px; max-height: 26px; padding: 2px 8px; font-size: 11.5px; }")
         self.pdf_copies_combo.setMinimumWidth(155)
         self.pdf_copies_combo.view().setMinimumWidth(175)
@@ -1600,6 +1601,11 @@ class SalesView(QWidget):
 
         date_q = self.date_input.date()
         bill_date = datetime.date(date_q.year(), date_q.month(), date_q.day())
+        from database import validate_period_open
+        ok_p, msg_p = validate_period_open(bill_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
 
         pay_mode = self.pay_mode_combo.currentText()
         bank_id = self.bank_combo.currentData() if pay_mode == "Bank" else None
@@ -1614,6 +1620,31 @@ class SalesView(QWidget):
                     session.add(default_cust)
                     session.flush()
                 cust_id = default_cust.id
+
+            # Customer Credit Limit Control
+            cust_obj = session.query(Customer).get(cust_id)
+            if cust_obj and balance > 0:
+                c_limit = float(getattr(cust_obj, "credit_limit", 0.0) or 0.0)
+                if c_limit > 0:
+                    prev_bal = 0.0
+                    if self.editing_sales_id:
+                        old_s = session.query(SalesMaster).get(self.editing_sales_id)
+                        if old_s and old_s.customer_id == cust_id:
+                            prev_bal = float(old_s.balance_receivable or 0.0)
+                    projected_due = float(cust_obj.outstanding_balance or 0.0) - prev_bal + float(balance)
+                    if projected_due > c_limit + 0.01:
+                        ans = QMessageBox.question(
+                            self,
+                            "Credit Limit Exceeded",
+                            f"Customer '{cust_obj.name}' has a Credit Limit of ₹{format_inr(c_limit)}.\n"
+                            f"Projected Outstanding Receivable: ₹{format_inr(projected_due)}.\n\n"
+                            "Do you want to override and save anyway?",
+                            QMessageBox.Yes | QMessageBox.No,
+                            QMessageBox.No,
+                        )
+                        if ans != QMessageBox.Yes:
+                            session.close()
+                            return
 
             dispatch_godown_id = self.godown_combo.currentData()
 
@@ -1652,6 +1683,10 @@ class SalesView(QWidget):
                     session.delete(tx)
 
                 # 5. Clear old sales items (they will be recreated)
+                from models import ProductSerial
+                for ps in session.query(ProductSerial).filter_by(sales_id=sale.id).all():
+                    ps.status = "InStock"
+                    ps.sales_id = None
                 sale.items.clear()
 
                 # 6. Check stock level availability for new quantities
@@ -1794,6 +1829,14 @@ class SalesView(QWidget):
                 )
                 session.add(s_item)
 
+                if sn_val:
+                    from models import ProductSerial
+                    for raw_sn in [s.strip() for s in str(sn_val).replace(";", ",").split(",") if s.strip()]:
+                        ps = session.query(ProductSerial).filter_by(serial_no=raw_sn).first()
+                        if ps:
+                            ps.status = "Sold"
+                            ps.sales_id = sale.id
+
                 if prod:
                     prod.stock_qty -= item_base_qty
                     if dispatch_godown_id:
@@ -1856,16 +1899,27 @@ class SalesView(QWidget):
                     bank = session.query(BankAccount).get(bank_id)
                     bank.balance += paid
 
+            from database import get_company_invoices_dir, record_audit_log
+            from utils.accounting import post_sale_voucher
+            post_sale_voucher(session, sale, pay_mode=pay_mode)
+            record_audit_log(
+                session,
+                action="UPDATE_SALE" if self.editing_sales_id else "CREATE_SALE",
+                entity_type="SalesMaster",
+                entity_id=sale.id,
+                summary=f"Sales Invoice {sale.invoice_number}: Total=₹{total:.2f}, Paid=₹{paid:.2f}",
+            )
+
             session.commit()
 
             pdf_data = self._build_invoice_pdf_data(session, sale, pdf_items, customer)
 
             # Prompt user to save PDF
-            os.makedirs("invoices", exist_ok=True)
-            default_path = os.path.abspath(f"invoices/{invoice_no}.pdf")
+            inv_dir = get_company_invoices_dir()
+            default_path = os.path.abspath(os.path.join(inv_dir, f"{invoice_no}.pdf"))
             
             # Generate PDF
-            generate_sales_pdf(pdf_data, default_path)
+            self._generate_sale_pdf_by_mode(pdf_data, default_path)
             
             # Inform user
             QMessageBox.information(
@@ -2195,9 +2249,10 @@ class SalesView(QWidget):
 
             pdf_data = self._build_invoice_pdf_data(session, sale, pdf_items, sale.customer)
 
-            os.makedirs("invoices", exist_ok=True)
-            path = os.path.abspath(f"invoices/{sale.invoice_number}.pdf")
-            generate_sales_pdf(pdf_data, path)
+            from database import get_company_invoices_dir
+            inv_dir = get_company_invoices_dir()
+            path = os.path.abspath(os.path.join(inv_dir, f"{sale.invoice_number}.pdf"))
+            self._generate_sale_pdf_by_mode(pdf_data, path)
             
             QMessageBox.information(self, "Success", f"Invoice PDF generated at:\n{path}")
             
@@ -2228,6 +2283,19 @@ class SalesView(QWidget):
                 QMessageBox.warning(self, "Error", "Invoice not found.")
                 session.close()
                 return
+
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(sale.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                session.close()
+                return
+
+            from models import ProductSerial
+            for ps in session.query(ProductSerial).filter_by(sales_id=sale.id).all():
+                ps.status = "InStock"
+                ps.sales_id = None
                 
             # Revert inventory stock
             for item in sale.items:
@@ -2273,7 +2341,11 @@ class SalesView(QWidget):
                 session.delete(p_rec)
 
             # Delete SalesMaster (which cascades to delete SalesItems)
+            s_id = sale.id
+            s_inv = sale.invoice_number
+            delete_journal_voucher(session, "sale", s_id)
             session.delete(sale)
+            record_audit_log(session, "DELETE_SALE", "SalesMaster", entity_id=s_id, summary=f"Deleted Sales Invoice {s_inv}")
             
             session.commit()
             QMessageBox.information(self, "Success", "Invoice deleted and related records reverted successfully.")
@@ -2427,3 +2499,70 @@ class SalesView(QWidget):
         self.discount_input.setValue(0.0)
         self._reset_dispatch_fields()
         self.refresh_data()
+
+    def _generate_sale_pdf_by_mode(self, pdf_data, output_path):
+        if pdf_data.get("pdf_copies") == "thermal":
+            from utils.pdf_generator import generate_thermal_sales_pdf
+            shop_info = {
+                "shop_name": pdf_data.get("shop_name", ""),
+                "address": pdf_data.get("shop_address", ""),
+                "phone": pdf_data.get("shop_contact", ""),
+                "gstin": pdf_data.get("shop_gst", ""),
+            }
+            th_items = []
+            for it in pdf_data.get("items", []):
+                th_items.append({
+                    "product_name": it.get("name", ""),
+                    "serial_no": it.get("serial_no", ""),
+                    "quantity": it.get("qty_num", 1),
+                    "unit_price": it.get("rate_incl_tax", it.get("rate", 0.0)),
+                    "total_price": it.get("total", 0.0),
+                })
+            th_inv = {
+                "invoice_no": pdf_data.get("invoice_number", ""),
+                "date": pdf_data.get("date", ""),
+                "customer_name": pdf_data.get("customer_name", ""),
+                "customer_phone": pdf_data.get("customer_mobile", ""),
+                "gst_enabled": pdf_data.get("gst_enabled", False),
+                "taxable_amount": pdf_data.get("taxable_amount", 0.0),
+                "total_cgst": pdf_data.get("total_cgst", 0.0),
+                "total_sgst": pdf_data.get("total_sgst", 0.0),
+                "total_igst": pdf_data.get("total_igst", 0.0),
+                "discount": pdf_data.get("discount", 0.0),
+                "round_off": pdf_data.get("round_off", 0.0),
+                "total_amount": pdf_data.get("total_amount", 0.0),
+                "paid_amount": pdf_data.get("paid_amount", 0.0),
+                "balance": pdf_data.get("balance", 0.0),
+            }
+            generate_thermal_sales_pdf(th_inv, th_items, shop_info, output_path)
+        else:
+            generate_sales_pdf(pdf_data, output_path)
+
+    def load_from_quotation(self, q_data):
+        """Pre-fill Sales Invoice from a Quotation / Proforma / Delivery Challan dict."""
+        self.cancel_edit_mode()
+        self.tabs.setCurrentIndex(0)
+        if q_data.get("customer_id"):
+            idx = self.customer_combo.findData(q_data["customer_id"])
+            if idx >= 0:
+                self.customer_combo.setCurrentIndex(idx)
+        self.discount_input.setValue(float(q_data.get("discount", 0.0) or 0.0))
+        self.invoice_items = []
+        for it in q_data.get("items", []):
+            p_cache = self.products_cache.get(it.get("product_id"))
+            self.invoice_items.append({
+                "product_id": it.get("product_id"),
+                "product_code": p_cache.product_code if p_cache else "-",
+                "serial_no": "",
+                "hsn_code": (p_cache.hsn_code if p_cache else "") or "",
+                "name": it.get("name") or (p_cache.name if p_cache else "Item"),
+                "category": p_cache.category if p_cache else "-",
+                "qty": float(it.get("qty", 1.0) or 1.0),
+                "base_qty": float(it.get("qty", 1.0) or 1.0),
+                "unit": it.get("unit", "Pcs"),
+                "rate": float(it.get("rate", 0.0) or 0.0),
+                "discount": float(it.get("discount", 0.0) or 0.0),
+                "gst_rate": float(it.get("gst_rate", 18.0) or 0.0),
+            })
+        self.update_table()
+        self.update_summary()

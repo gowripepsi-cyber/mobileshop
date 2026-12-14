@@ -17,6 +17,8 @@ from ui.money_transfer import MoneyTransferView
 from ui.banking.bank_cash_view import BankCashView
 from ui.expenses import ExpensesView
 from ui.staff import StaffView
+from ui.sales.quotations import QuotationsView
+from ui.inventory.stock_adjustment import StockAdjustmentView
 from utils.translator import tr, get_current_language, set_current_language
 
 class MainWindow(QMainWindow):
@@ -73,8 +75,10 @@ class MainWindow(QMainWindow):
         nav_groups_data = [
             ("OPERATIONS & BILLING", [
                 ("Sales Invoice", 3, "Ctrl+4"),
+                ("Quotations & Challans", 13, "Ctrl+Shift+Q"),
                 ("Purchase Entry", 2, "Ctrl+3"),
                 ("Upload Existing Stock", 12, "Ctrl+Shift+E"),
+                ("Stock Audit / Adjustment", 14, "Ctrl+Shift+A"),
                 ("Service Cards", 4, "Ctrl+5"),
             ]),
             ("FINANCE", [
@@ -329,6 +333,8 @@ class MainWindow(QMainWindow):
         self.expenses_view = ExpensesView(self)
         self.staff_view = StaffView(self)
         self.existing_stock_view = ExistingStockView(self)
+        self.quotations_view = QuotationsView(self)
+        self.stock_adjustment_view = StockAdjustmentView(self)
 
         # Add Views to Stacked Widget in order
         self.stacked_widget.addWidget(self.dashboard_view)       # 0
@@ -344,6 +350,8 @@ class MainWindow(QMainWindow):
         self.stacked_widget.addWidget(self.expenses_view)         # 10
         self.stacked_widget.addWidget(self.staff_view)            # 11
         self.stacked_widget.addWidget(self.existing_stock_view)   # 12
+        self.stacked_widget.addWidget(self.quotations_view)       # 13
+        self.stacked_widget.addWidget(self.stock_adjustment_view) # 14
 
         content_wrapper_layout.addWidget(self.stacked_widget)
         main_layout.addWidget(content_wrapper)
@@ -498,10 +506,20 @@ class MainWindow(QMainWindow):
             9: "Bank Accounts & Cash Drawer Management",
             10: "Daily Expenses & Cost Management",
             11: "Staff & Payroll Management",
-            12: "Upload Existing Stock / Opening Inventory"
+            12: "Upload Existing Stock / Opening Inventory",
+            13: "Quotations, Proforma & Delivery Challans",
+            14: "Stock Audit, Adjustments & Serial Pool",
         }
         raw_title = title_map.get(index, "Inventory & Accounting")
         self.header_title.setText(tr(raw_title))
+
+    def open_sales_from_quotation(self, q_data):
+        self.switch_view(3)
+        self.sales_view.load_from_quotation(q_data)
+
+    def open_purchase_from_po(self, po_data):
+        self.switch_view(2)
+        self.purchase_view.load_from_po(po_data)
 
     def toggle_language(self):
         curr = get_current_language()

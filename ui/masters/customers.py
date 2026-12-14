@@ -11,7 +11,7 @@ class CustomerDialog(QDialog):
         self.customer = customer
         self.initial_name = initial_name
         self.setWindowTitle("Edit Customer" if customer else "Add New Customer")
-        self.setFixedSize(400, 360)
+        self.setFixedSize(420, 430)
         self.init_ui()
 
     def init_ui(self):
@@ -25,6 +25,11 @@ class CustomerDialog(QDialog):
         self.outstanding_input = QLineEdit()
         self.outstanding_input.setProperty("is_amount", True)
         self.outstanding_input.setText("0.00")
+        self.credit_limit_input = QLineEdit()
+        self.credit_limit_input.setProperty("is_amount", True)
+        self.credit_limit_input.setText("0.00")
+        self.credit_days_input = QLineEdit()
+        self.credit_days_input.setText("0")
 
         if not self.customer and self.initial_name:
             self.name_input.setText(self.initial_name)
@@ -34,6 +39,8 @@ class CustomerDialog(QDialog):
         form_layout.addRow("Address:", self.address_input)
         form_layout.addRow("GSTIN (Optional):", self.gst_input)
         form_layout.addRow("Outstanding Balance (₹):", self.outstanding_input)
+        form_layout.addRow("Credit Limit (₹, 0 = Unlimited):", self.credit_limit_input)
+        form_layout.addRow("Credit Period (Days):", self.credit_days_input)
 
         layout.addLayout(form_layout)
 
@@ -56,6 +63,8 @@ class CustomerDialog(QDialog):
             self.address_input.setText(self.customer.address or "")
             self.gst_input.setText(self.customer.gst or "")
             self.outstanding_input.setText(str(self.customer.outstanding_balance))
+            self.credit_limit_input.setText(str(float(getattr(self.customer, "credit_limit", 0.0) or 0.0)))
+            self.credit_days_input.setText(str(int(getattr(self.customer, "credit_days", 0) or 0)))
 
     def handle_save(self):
         name = self.name_input.text().strip()
@@ -69,8 +78,10 @@ class CustomerDialog(QDialog):
 
         try:
             outstanding = float(self.outstanding_input.text())
+            credit_limit = float(self.credit_limit_input.text() or 0.0)
+            credit_days = int(float(self.credit_days_input.text() or 0))
         except ValueError:
-            QMessageBox.warning(self, "Validation Error", "Outstanding balance must be a number.")
+            QMessageBox.warning(self, "Validation Error", "Outstanding balance, Credit Limit, and Credit Days must be numeric.")
             return
 
         session = Session()
@@ -82,12 +93,16 @@ class CustomerDialog(QDialog):
                 cust.address = address
                 cust.gst = gst
                 cust.outstanding_balance = outstanding
+                cust.credit_limit = max(0.0, credit_limit)
+                cust.credit_days = max(0, credit_days)
                 self.saved_customer_id = cust.id
                 self.saved_customer_name = cust.name
             else:
                 new_cust = Customer(
                     name=name, mobile=mobile, address=address, gst=gst,
-                    outstanding_balance=outstanding
+                    outstanding_balance=outstanding,
+                    credit_limit=max(0.0, credit_limit),
+                    credit_days=max(0, credit_days),
                 )
                 session.add(new_cust)
                 session.flush()

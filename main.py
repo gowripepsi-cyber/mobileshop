@@ -133,6 +133,16 @@ def main():
             next_mode = "login"
             continue
         else:
+            try:
+                sess = Session()
+                auto_bk = sess.query(Setting).filter_by(key='auto_backup_on_exit').first()
+                enabled = (auto_bk.value or 'true').lower() == 'true' if auto_bk else True
+                sess.close()
+                if enabled:
+                    from utils.db_backup import auto_backup_active_company
+                    auto_backup_active_company(keep_last=10)
+            except Exception:
+                pass
             sys.exit(0)
 
 if __name__ == "__main__":

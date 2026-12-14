@@ -790,6 +790,13 @@ class PurchaseReturnEntryWidget(QWidget):
 
         date_q = self.date_input.date()
         ret_date = datetime.date(date_q.year(), date_q.month(), date_q.day())
+        from database import validate_period_open
+        ok_p, msg_p = validate_period_open(ret_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            if hasattr(self, 'save_btn'): self.save_btn.setEnabled(True)
+            if hasattr(self, 'save_bottom_btn'): self.save_bottom_btn.setEnabled(True)
+            return
 
         pay_mode = self.pay_mode_combo.currentText()
         bank_id = self.bank_combo.currentData() if pay_mode == "Bank" else None
@@ -907,6 +914,28 @@ class PurchaseReturnEntryWidget(QWidget):
                     bank = session.query(BankAccount).get(bank_id)
                     bank.balance += refund
 
+            orig_pm = session.query(PurchaseMaster).get(purchase_master_id) if purchase_master_id else None
+            if orig_pm and getattr(orig_pm, "gst_enabled", False) and orig_pm.total_amount and orig_pm.total_amount > 0:
+                ratio = min(1.0, total / orig_pm.total_amount)
+                purchase_return.gst_enabled = True
+                purchase_return.gst_type = orig_pm.gst_type or "CGST+SGST"
+                purchase_return.taxable_amount = round(float(orig_pm.taxable_amount or 0.0) * ratio, 2)
+                purchase_return.total_cgst = round(float(orig_pm.total_cgst or 0.0) * ratio, 2)
+                purchase_return.total_sgst = round(float(orig_pm.total_sgst or 0.0) * ratio, 2)
+                purchase_return.total_igst = round(float(orig_pm.total_igst or 0.0) * ratio, 2)
+                purchase_return.total_gst = round(float(orig_pm.total_gst or 0.0) * ratio, 2)
+            else:
+                purchase_return.taxable_amount = round(total, 2)
+
+            from database import get_company_invoices_dir, record_audit_log
+            from utils.accounting import post_purchase_return_voucher
+            post_purchase_return_voucher(session, purchase_return, pay_mode=pay_mode)
+            record_audit_log(
+                session, "CREATE_PURCHASE_RETURN", "PurchaseReturnMaster",
+                entity_id=purchase_return.id,
+                summary=f"Debit Note {return_no}: Total=₹{total:.2f}",
+            )
+
             session.commit()
 
             # Generate PDF Debit Note
@@ -938,8 +967,8 @@ class PurchaseReturnEntryWidget(QWidget):
                 "balance_deducted": adj
             }
 
-            os.makedirs("invoices", exist_ok=True)
-            path = os.path.abspath(f"invoices/{return_no}.pdf")
+            inv_dir = get_company_invoices_dir()
+            path = os.path.abspath(os.path.join(inv_dir, f"{return_no}.pdf"))
             generate_purchase_return_pdf(pdf_data, path)
 
             QMessageBox.information(self, "Success", f"Purchase return saved successfully!\nPDF generated at:\n{path}")
@@ -1232,8 +1261,9 @@ class PurchaseReturnHistoryWidget(QWidget):
                 "balance_deducted": ret.balance_deducted
             }
 
-            os.makedirs("invoices", exist_ok=True)
-            path = os.path.abspath(f"invoices/{ret.return_number}.pdf")
+            from database import get_company_invoices_dir
+            inv_dir = get_company_invoices_dir()
+            path = os.path.abspath(os.path.join(inv_dir, f"{ret.return_number}.pdf"))
             generate_purchase_return_pdf(pdf_data, path)
 
             QMessageBox.information(self, "Success", f"Purchase return PDF generated at:\n{path}")
@@ -1263,6 +1293,13 @@ class PurchaseReturnHistoryWidget(QWidget):
                 QMessageBox.warning(self, "Error", "Return record not found.")
                 return
 
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(ret.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                return
+
             # Revert stock deductions (add back returned stock)
             for item in ret.items:
                 prod = session.query(Product).get(item.product_id)
@@ -1289,7 +1326,11 @@ class PurchaseReturnHistoryWidget(QWidget):
                     bank.balance -= tx.amount # Revert bank deposit
                 session.delete(tx)
 
+            r_id = ret.id
+            r_no = ret.return_number
+            delete_journal_voucher(session, "purchase_return", r_id)
             session.delete(ret)
+            record_audit_log(session, "DELETE_PURCHASE_RETURN", "PurchaseReturnMaster", entity_id=r_id, summary=f"Deleted Debit Note {r_no}")
             session.commit()
 
             QMessageBox.information(self, "Success", "Return record deleted and stock/ledger reverted successfully.")

@@ -36,6 +36,8 @@ class Customer(Base):
     address = Column(Text)
     gst = Column(String, nullable=True)
     outstanding_balance = Column(Float, default=0.0)
+    credit_limit = Column(Float, default=0.0)  # 0.0 = unlimited
+    credit_days = Column(Integer, default=0)   # 0 = default due terms
     
     sales = relationship("SalesMaster", back_populates="customer")
 
@@ -195,11 +197,13 @@ class PurchaseMaster(Base):
     balance_payable = Column(Float, default=0.0)
     gst_enabled = Column(Boolean, default=False)
     gst_type = Column(String, default="CGST+SGST")
+    tax_mode = Column(String, default="exclusive")
     taxable_amount = Column(Float, default=0.0)
     total_cgst = Column(Float, default=0.0)
     total_sgst = Column(Float, default=0.0)
     total_igst = Column(Float, default=0.0)
     total_gst = Column(Float, default=0.0)
+    round_off = Column(Float, default=0.0)
     
     supplier = relationship("Supplier", back_populates="purchases")
     godown = relationship("Godown")
@@ -335,6 +339,11 @@ class ServiceJob(Base):
     total_amount = Column(Float, default=0.0)
     paid_amount = Column(Float, default=0.0)
     balance = Column(Float, default=0.0)
+    gst_enabled = Column(Boolean, default=False)
+    gst_rate = Column(Float, default=0.0)
+    sac_code = Column(String, nullable=True)
+    taxable_amount = Column(Float, default=0.0)
+    total_gst = Column(Float, default=0.0)
     created_at = Column(DateTime, default=datetime.datetime.now)
 
     # Onsite Installation & Field Service Attributes
@@ -596,6 +605,13 @@ class SalesReturnMaster(Base):
     total_amount = Column(Float, default=0.0)
     refund_amount = Column(Float, default=0.0)
     balance_deducted = Column(Float, default=0.0)
+    gst_enabled = Column(Boolean, default=False)
+    gst_type = Column(String, default="CGST+SGST")
+    taxable_amount = Column(Float, default=0.0)
+    total_cgst = Column(Float, default=0.0)
+    total_sgst = Column(Float, default=0.0)
+    total_igst = Column(Float, default=0.0)
+    total_gst = Column(Float, default=0.0)
     
     customer = relationship("Customer")
     sales = relationship("SalesMaster")
@@ -654,6 +670,13 @@ class PurchaseReturnMaster(Base):
     total_amount = Column(Float, default=0.0)
     refund_received = Column(Float, default=0.0)
     balance_deducted = Column(Float, default=0.0)
+    gst_enabled = Column(Boolean, default=False)
+    gst_type = Column(String, default="CGST+SGST")
+    taxable_amount = Column(Float, default=0.0)
+    total_cgst = Column(Float, default=0.0)
+    total_sgst = Column(Float, default=0.0)
+    total_igst = Column(Float, default=0.0)
+    total_gst = Column(Float, default=0.0)
     
     supplier = relationship("Supplier")
     purchase = relationship("PurchaseMaster")
@@ -905,3 +928,171 @@ class PurchaseOrderItem(Base):
         if value is not None and value < 0:
             raise ValueError(f"Purchase order item {key} cannot be negative ({value}).")
         return value
+
+
+# ==============================================================================
+# ENTERPRISE ACCOUNTING, AUDIT, SERIAL TRACKING, STOCK ADJUSTMENT & QUOTATIONS
+# ==============================================================================
+
+class Account(Base):
+    __tablename__ = 'accounts'
+    id = Column(Integer, primary_key=True)
+    code = Column(String, unique=True, nullable=False)
+    name = Column(String, unique=True, nullable=False)
+    account_type = Column(String, nullable=False)  # Asset, Liability, Equity, Revenue, Expense
+    parent_name = Column(String, nullable=True)
+    is_system = Column(Boolean, default=True)
+    opening_balance = Column(Float, default=0.0)  # +ve = normal side (Dr for Asset/Exp, Cr for Liab/Eq/Rev)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.datetime.now)
+
+
+class JournalEntry(Base):
+    __tablename__ = 'journal_entries'
+    id = Column(Integer, primary_key=True)
+    entry_number = Column(String, unique=True, nullable=False, index=True)
+    date = Column(Date, default=datetime.date.today, index=True)
+    voucher_type = Column(String, default='Journal')  # Sales, Purchase, Receipt, Payment, Expense, Journal, Contra, CreditNote, DebitNote, StockAdj, Salary
+    narration = Column(Text, nullable=True)
+    ref_type = Column(String, nullable=True, index=True)
+    ref_id = Column(Integer, nullable=True, index=True)
+    total_amount = Column(Float, default=0.0)
+    created_by = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.now)
+
+    lines = relationship("JournalLine", back_populates="entry", cascade="all, delete-orphan")
+
+
+class JournalLine(Base):
+    __tablename__ = 'journal_lines'
+    id = Column(Integer, primary_key=True)
+    entry_id = Column(Integer, ForeignKey('journal_entries.id'), nullable=False)
+    account_id = Column(Integer, ForeignKey('accounts.id'), nullable=False)
+    debit = Column(Float, default=0.0)
+    credit = Column(Float, default=0.0)
+    line_note = Column(String, nullable=True)
+
+    entry = relationship("JournalEntry", back_populates="lines")
+    account = relationship("Account")
+
+    @validates('debit', 'credit')
+    def validate_line_amounts(self, key, value):
+        if value is not None and value < 0:
+            raise ValueError(f"Journal {key} cannot be negative ({value}).")
+        return value
+
+
+class AuditLog(Base):
+    __tablename__ = 'audit_logs'
+    id = Column(Integer, primary_key=True)
+    timestamp = Column(DateTime, default=datetime.datetime.now, index=True)
+    user_id = Column(Integer, nullable=True)
+    username = Column(String, default='system')
+    action = Column(String, nullable=False)       # CREATE, UPDATE, DELETE, LOCK, EXPORT, LOGIN
+    entity_type = Column(String, nullable=False)  # SalesInvoice, PurchaseBill, StockAdjustment, etc.
+    entity_id = Column(String, nullable=True)
+    summary = Column(Text, nullable=True)
+
+
+class ProductSerial(Base):
+    __tablename__ = 'product_serials'
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey('products.id'), nullable=False)
+    serial_no = Column(String, nullable=False, index=True)
+    godown_id = Column(Integer, ForeignKey('godowns.id'), nullable=True)
+    status = Column(String, default='InStock')  # InStock, Sold, Returned, Defective
+    purchase_id = Column(Integer, ForeignKey('purchase_master.id'), nullable=True)
+    sales_id = Column(Integer, ForeignKey('sales_master.id'), nullable=True)
+    warranty_expiry = Column(Date, nullable=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('product_id', 'serial_no', name='uq_product_serial_unit'),
+    )
+
+    product = relationship("Product")
+    godown = relationship("Godown")
+
+
+class StockAdjustment(Base):
+    __tablename__ = 'stock_adjustments'
+    id = Column(Integer, primary_key=True)
+    adjustment_number = Column(String, unique=True, nullable=False)
+    date = Column(Date, default=datetime.date.today)
+    godown_id = Column(Integer, ForeignKey('godowns.id'), nullable=True)
+    reason = Column(String, default='Physical Audit')  # Physical Audit, Damage, Shrinkage, Found Stock
+    total_qty_delta = Column(Float, default=0.0)
+    total_value_delta = Column(Float, default=0.0)
+    notes = Column(Text, nullable=True)
+    created_by = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.now)
+
+    godown = relationship("Godown")
+    items = relationship("StockAdjustmentItem", back_populates="adjustment", cascade="all, delete-orphan")
+
+
+class StockAdjustmentItem(Base):
+    __tablename__ = 'stock_adjustment_items'
+    id = Column(Integer, primary_key=True)
+    adjustment_id = Column(Integer, ForeignKey('stock_adjustments.id'), nullable=False)
+    product_id = Column(Integer, ForeignKey('products.id'), nullable=False)
+    system_qty = Column(Float, default=0.0)
+    counted_qty = Column(Float, default=0.0)
+    delta_qty = Column(Float, default=0.0)
+    rate = Column(Float, default=0.0)
+    value_delta = Column(Float, default=0.0)
+
+    adjustment = relationship("StockAdjustment", back_populates="items")
+    product = relationship("Product")
+
+
+class QuotationMaster(Base):
+    __tablename__ = 'quotation_master'
+    id = Column(Integer, primary_key=True)
+    doc_number = Column(String, unique=True, nullable=False, index=True)
+    doc_type = Column(String, default='Quotation')  # Quotation, Proforma Invoice, Delivery Challan
+    date = Column(Date, default=datetime.date.today)
+    valid_until = Column(Date, nullable=True)
+    customer_id = Column(Integer, ForeignKey('customers.id'), nullable=False)
+    godown_id = Column(Integer, ForeignKey('godowns.id'), nullable=True)
+    status = Column(String, default='Open')  # Open, Converted, Cancelled
+    gst_enabled = Column(Boolean, default=True)
+    gst_type = Column(String, default='CGST+SGST')
+    tax_mode = Column(String, default='inclusive')
+    taxable_amount = Column(Float, default=0.0)
+    total_cgst = Column(Float, default=0.0)
+    total_sgst = Column(Float, default=0.0)
+    total_igst = Column(Float, default=0.0)
+    total_gst = Column(Float, default=0.0)
+    round_off = Column(Float, default=0.0)
+    total_amount = Column(Float, default=0.0)
+    notes = Column(Text, nullable=True)
+    converted_sales_id = Column(Integer, ForeignKey('sales_master.id'), nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.now)
+
+    customer = relationship("Customer")
+    godown = relationship("Godown")
+    items = relationship("QuotationItem", back_populates="quotation", cascade="all, delete-orphan")
+
+
+class QuotationItem(Base):
+    __tablename__ = 'quotation_items'
+    id = Column(Integer, primary_key=True)
+    quotation_id = Column(Integer, ForeignKey('quotation_master.id'), nullable=False)
+    product_id = Column(Integer, ForeignKey('products.id'), nullable=False)
+    qty = Column(Float, default=1.0)
+    base_qty = Column(Float, nullable=True)
+    rate = Column(Float, default=0.0)
+    unit = Column(String, nullable=True, default='Pcs')
+    hsn_code = Column(String, nullable=True)
+    serial_no = Column(String, nullable=True)
+    gst_rate = Column(Float, default=0.0)
+    taxable_value = Column(Float, default=0.0)
+    tax_amount = Column(Float, default=0.0)
+    cgst_amount = Column(Float, default=0.0)
+    sgst_amount = Column(Float, default=0.0)
+    igst_amount = Column(Float, default=0.0)
+
+    quotation = relationship("QuotationMaster", back_populates="items")
+    product = relationship("Product")

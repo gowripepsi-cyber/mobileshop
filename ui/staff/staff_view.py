@@ -429,6 +429,11 @@ class SalaryPaymentDialog(QDialog):
 
         q_date = self.date_input.date()
         p_date = datetime.date(q_date.year(), q_date.month(), q_date.day())
+        from database import validate_period_open
+        ok_p, msg_p = validate_period_open(p_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
         ptype = self.type_combo.currentText()
         m_val = self.month_combo.currentText()
         notes = self.notes_input.toPlainText().strip()
@@ -474,6 +479,11 @@ class SalaryPaymentDialog(QDialog):
                     source_id=sal.id,
                     description=txn_desc
                 ))
+
+            from database import record_audit_log
+            from utils.accounting import post_salary_voucher
+            post_salary_voucher(session, sal)
+            record_audit_log(session, "STAFF_SALARY_PAYOUT", "StaffSalaryPayment", entity_id=sal.id, summary=f"Salary {pnum} [{staff_name}]: ₹{net:.2f}")
 
             session.commit()
             self.accept()
@@ -1044,9 +1054,19 @@ class StaffView(QWidget):
         if confirm == QMessageBox.Yes:
             session = Session()
             try:
+                from database import validate_period_open, record_audit_log
+                from utils.accounting import delete_journal_voucher
+                sal_obj = session.query(StaffSalaryPayment).get(payment_id)
+                if sal_obj:
+                    ok_p, msg_p = validate_period_open(sal_obj.date, session=session)
+                    if not ok_p:
+                        QMessageBox.warning(self, "Period Locked", msg_p)
+                        return
                 session.query(CashTransaction).filter_by(source_type='salary', source_id=payment_id).delete()
                 session.query(BankTransaction).filter_by(source_type='salary', source_id=payment_id).delete()
+                delete_journal_voucher(session, "salary", payment_id)
                 session.query(StaffSalaryPayment).filter_by(id=payment_id).delete()
+                record_audit_log(session, "DELETE_SALARY", "StaffSalaryPayment", entity_id=payment_id, summary=f"Deleted Salary Record #{payment_id}")
                 session.commit()
                 self.load_data()
             except Exception as e:

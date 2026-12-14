@@ -652,6 +652,83 @@ class SettingsView(QWidget):
         layout.addWidget(db_frame)
 
         # -------------------------------------------------------------
+        # Part 1B: Accounting Period, Lock Date & Auto-Backup
+        # -------------------------------------------------------------
+        from PySide6.QtWidgets import QDateEdit
+        from PySide6.QtCore import QDate
+
+        acc_frame = QFrame()
+        acc_frame.setProperty("class", "CardFrame")
+        acc_frame.setMinimumWidth(320)
+        acc_frame.setMaximumWidth(850)
+        acc_layout = QVBoxLayout(acc_frame)
+        acc_layout.setContentsMargins(25, 22, 25, 22)
+        acc_layout.setSpacing(12)
+
+        acc_title = QLabel("Accounting Period, Period Lock & Backup Automation")
+        acc_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #0f172a;")
+        acc_layout.addWidget(acc_title)
+
+        acc_desc = QLabel(
+            "Configure Financial Year dates, lock closed periods so backdated entries/edits/deletions are blocked, "
+            "and enable automatic database backups inside the active company's backups folder on exit."
+        )
+        acc_desc.setWordWrap(True)
+        acc_desc.setStyleSheet("color: #64748b; font-size: 13px;")
+        acc_layout.addWidget(acc_desc)
+
+        fy_row = QHBoxLayout()
+        fy_row.setSpacing(12)
+        fy_row.addWidget(QLabel("FY Start Date:"))
+        self.fy_start_date_input = QDateEdit()
+        self.fy_start_date_input.setCalendarPopup(True)
+        self.fy_start_date_input.setDisplayFormat("yyyy-MM-dd")
+        self.fy_start_date_input.setFixedHeight(36)
+        fy_row.addWidget(self.fy_start_date_input)
+
+        fy_row.addWidget(QLabel("FY End Date:"))
+        self.fy_end_date_input = QDateEdit()
+        self.fy_end_date_input.setCalendarPopup(True)
+        self.fy_end_date_input.setDisplayFormat("yyyy-MM-dd")
+        self.fy_end_date_input.setFixedHeight(36)
+        fy_row.addWidget(self.fy_end_date_input)
+        fy_row.addStretch()
+        acc_layout.addLayout(fy_row)
+
+        lock_row = QHBoxLayout()
+        lock_row.setSpacing(12)
+        self.period_lock_check = QCheckBox("Lock Accounting Period up to:")
+        self.period_lock_check.setStyleSheet("font-weight: 600; color: #0f172a;")
+        lock_row.addWidget(self.period_lock_check)
+
+        self.period_lock_date_input = QDateEdit()
+        self.period_lock_date_input.setCalendarPopup(True)
+        self.period_lock_date_input.setDisplayFormat("yyyy-MM-dd")
+        self.period_lock_date_input.setFixedHeight(36)
+        self.period_lock_date_input.setDate(QDate.currentDate())
+        self.period_lock_date_input.setEnabled(False)
+        self.period_lock_check.toggled.connect(self.period_lock_date_input.setEnabled)
+        lock_row.addWidget(self.period_lock_date_input)
+        lock_row.addStretch()
+        acc_layout.addLayout(lock_row)
+
+        self.auto_backup_exit_check = QCheckBox("Auto-Backup Active Company Database on Clean Exit (keeps last 10 snapshots)")
+        self.auto_backup_exit_check.setStyleSheet("color: #334155; font-size: 13px;")
+        acc_layout.addWidget(self.auto_backup_exit_check)
+
+        save_acc_row = QHBoxLayout()
+        save_acc_btn = QPushButton("Save Period & Backup Settings")
+        save_acc_btn.setProperty("class", "PrimaryBtn")
+        save_acc_btn.setFixedHeight(38)
+        save_acc_btn.clicked.connect(self.save_accounting_period_settings)
+        save_acc_row.addWidget(save_acc_btn)
+        save_acc_row.addStretch()
+        acc_layout.addLayout(save_acc_row)
+
+        layout.addWidget(acc_frame)
+        self.load_accounting_period_settings()
+
+        # -------------------------------------------------------------
         # Part 2: Danger Zone – Factory Restore / Reset All Data
         # -------------------------------------------------------------
         danger_frame = QFrame()
@@ -1086,6 +1163,88 @@ class SettingsView(QWidget):
         finally:
             session.close()
 
+    def _get_current_username(self):
+        main_window = self.window()
+        if hasattr(main_window, 'user_data') and main_window.user_data:
+            return main_window.user_data.get('username', 'admin')
+        return 'admin'
+
+    def load_accounting_period_settings(self):
+        from PySide6.QtCore import QDate
+        session = Session()
+        try:
+            def _val(key, default=""):
+                row = session.query(Setting).filter_by(key=key).first()
+                return (row.value or default) if row else default
+
+            fy_s = QDate.fromString(_val('fy_start_date', ''), "yyyy-MM-dd")
+            fy_e = QDate.fromString(_val('fy_end_date', ''), "yyyy-MM-dd")
+            if fy_s.isValid() and hasattr(self, 'fy_start_date_input'):
+                self.fy_start_date_input.setDate(fy_s)
+            if fy_e.isValid() and hasattr(self, 'fy_end_date_input'):
+                self.fy_end_date_input.setDate(fy_e)
+
+            lock_str = _val('accounting_lock_date', '').strip()
+            if hasattr(self, 'period_lock_check') and hasattr(self, 'period_lock_date_input'):
+                lock_d = QDate.fromString(lock_str, "yyyy-MM-dd") if lock_str else QDate()
+                if lock_d.isValid():
+                    self.period_lock_check.setChecked(True)
+                    self.period_lock_date_input.setDate(lock_d)
+                    self.period_lock_date_input.setEnabled(True)
+                else:
+                    self.period_lock_check.setChecked(False)
+                    self.period_lock_date_input.setEnabled(False)
+
+            if hasattr(self, 'auto_backup_exit_check'):
+                self.auto_backup_exit_check.setChecked(_val('auto_backup_on_exit', 'true').lower() == 'true')
+        except Exception:
+            pass
+        finally:
+            session.close()
+
+    def save_accounting_period_settings(self):
+        from database import record_audit_log
+        fy_start = self.fy_start_date_input.date().toString("yyyy-MM-dd")
+        fy_end = self.fy_end_date_input.date().toString("yyyy-MM-dd")
+        if fy_start > fy_end:
+            QMessageBox.warning(self, "Invalid Dates", "FY Start Date cannot be after FY End Date.")
+            return
+
+        lock_val = (
+            self.period_lock_date_input.date().toString("yyyy-MM-dd")
+            if self.period_lock_check.isChecked()
+            else ""
+        )
+        auto_bk = "true" if self.auto_backup_exit_check.isChecked() else "false"
+
+        session = Session()
+        try:
+            for k, v in (
+                ("fy_start_date", fy_start),
+                ("fy_end_date", fy_end),
+                ("accounting_lock_date", lock_val),
+                ("auto_backup_on_exit", auto_bk),
+            ):
+                row = session.query(Setting).filter_by(key=k).first()
+                if not row:
+                    session.add(Setting(key=k, value=v))
+                else:
+                    row.value = v
+            record_audit_log(
+                session,
+                action="UPDATE_PERIOD_SETTINGS",
+                entity_type="Setting",
+                summary=f"FY {fy_start}..{fy_end}, Lock={lock_val or 'None'}, AutoBackup={auto_bk}",
+                username=self._get_current_username(),
+            )
+            session.commit()
+            QMessageBox.information(self, "Saved", "Accounting period, lock date, and auto-backup settings saved.")
+        except Exception as e:
+            session.rollback()
+            QMessageBox.critical(self, "Error", f"Failed to save period settings: {e}")
+        finally:
+            session.close()
+
     def create_backup(self):
         # Open file dialog to choose directory
         dir_path = QFileDialog.getExistingDirectory(self, "Select Backup Destination Folder")
@@ -1094,6 +1253,15 @@ class SettingsView(QWidget):
 
         success, result = backup_db(dir_path)
         if success:
+            from database import record_audit_log
+            session = Session()
+            try:
+                record_audit_log(session, "BACKUP", "Database", summary=f"Manual backup saved to {result}", username=self._get_current_username())
+                session.commit()
+            except Exception:
+                session.rollback()
+            finally:
+                session.close()
             QMessageBox.information(self, "Backup Success", f"Database backed up successfully to:\n{result}")
         else:
             QMessageBox.critical(self, "Backup Failed", f"An error occurred: {result}")
