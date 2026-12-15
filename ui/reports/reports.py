@@ -4,7 +4,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTable
                              QTableWidgetItem, QHeaderView, QPushButton, QCheckBox, 
                              QMessageBox, QFileDialog, QTabWidget, QFrame, QFormLayout,
                              QComboBox, QDateEdit, QDoubleSpinBox, QDialog, QGridLayout,
-                             QDialogButtonBox)
+                             QDialogButtonBox, QStackedWidget, QButtonGroup, QScrollArea,
+                             QLineEdit, QAbstractItemView)
 from PySide6.QtCore import Qt, QDate
 from PySide6.QtGui import QColor
 from utils.formatters import format_inr, calculate_gst_line, effective_sale_tax_mode
@@ -13,115 +14,383 @@ from sqlalchemy.orm import joinedload
 from models import Product, Customer, Supplier, BankAccount, SalesMaster, SalesItem, PurchaseMaster, PurchaseItem, ServiceJob, ServicePart, CashTransaction, BankTransaction, Payment, SalesReturnMaster, SalesReturnItem, PurchaseReturnMaster, PurchaseReturnItem, Godown, GodownStock
 from utils.unit_converter import format_product_stock
 
+class _ReportsTabCompat:
+    """Compatibility wrapper so external callers using reports_view.tabs.setCurrentIndex(...) keep working."""
+    def __init__(self, reports_view):
+        self._rv = reports_view
+
+    def setCurrentIndex(self, index):
+        self._rv.select_report(index)
+
+    def currentIndex(self):
+        return self._rv.report_stack.currentIndex()
+
+    def count(self):
+        return self._rv.report_stack.count()
+
+    def widget(self, index):
+        return self._rv.report_stack.widget(index)
+
+
 class ReportsView(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.init_ui()
 
     def init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(15)
+        root_layout = QHBoxLayout(self)
+        root_layout.setContentsMargins(16, 16, 16, 16)
+        root_layout.setSpacing(14)
 
-        self.tabs = QTabWidget()
+        # ------------------------------------------------------------------
+        # LEFT SIDE: Categorized Report Directory Rail (No clipped tabs!)
+        # ------------------------------------------------------------------
+        nav_card = QFrame()
+        nav_card.setFixedWidth(240)
+        nav_card.setStyleSheet("""
+            QFrame {
+                background-color: #ffffff;
+                border: 1px solid #e2e8f0;
+                border-radius: 14px;
+            }
+        """)
+        nav_outer = QVBoxLayout(nav_card)
+        nav_outer.setContentsMargins(10, 14, 10, 14)
+        nav_outer.setSpacing(6)
 
-        # Tab 1: Ledgers
+        dir_hdr = QLabel("REPORT DIRECTORY")
+        dir_hdr.setStyleSheet(
+            "font-size: 11px; font-weight: 800; color: #64748b; "
+            "letter-spacing: 0.8px; padding: 2px 8px 6px 8px; border: none; background: transparent;"
+        )
+        nav_outer.addWidget(dir_hdr)
+
+        nav_scroll = QScrollArea()
+        nav_scroll.setWidgetResizable(True)
+        nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        nav_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+
+        nav_inner = QWidget()
+        nav_inner.setStyleSheet("background: transparent;")
+        nav_layout = QVBoxLayout(nav_inner)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(2)
+
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+        self._nav_buttons = {}
+        self._report_meta = {
+            0: ("Cash & Bank Ledgers", "Real-time cash drawer & bank book transaction register"),
+            1: ("Inventory Profitability", "FIFO item-level purchase vs sale margin analysis"),
+            2: ("Export Data Reports", "Generate Excel exports for operational registers"),
+            3: ("Customer Receivables", "Customer-wise open balances, invoice dues & statements"),
+            4: ("Supplier Payables", "Supplier-wise pending purchase bills & settlement history"),
+            5: ("GST Returns (GSTR-1, 2 & 3B)", "Slab tax liability, Credit/Debit note netting & GSTN JSON"),
+            6: ("Accounting & Vouchers", "Double-entry Chart of Accounts & General Ledger journal"),
+            7: ("Financial Statements", "Trial Balance, Trading & P&L, and Balance Sheet snapshot"),
+            8: ("Receivables & Payables Ageing", "Overdue invoice ageing across 0-30, 31-60, 61-90 & 90+ days"),
+            9: ("Audit Trail & Security Logs", "Chronological user activity & financial event audit log"),
+        }
+
+        groups = [
+            ("TREASURY & OUTSTANDING", [
+                (0, "Cash && Bank Ledgers"),
+                (3, "Customer Receivables"),
+                (4, "Supplier Payables"),
+                (8, "Party Ageing (0-90+ d)"),
+            ]),
+            ("ACCOUNTING & TAX", [
+                (7, "Financial Statements"),
+                (6, "Accounting && Vouchers"),
+                (5, "GST Returns (GSTR-1/2/3B)"),
+                (9, "Audit Trail Logs"),
+            ]),
+            ("INVENTORY & EXPORTS", [
+                (1, "Inventory Profitability"),
+                (2, "Export Data Reports"),
+            ]),
+        ]
+
+        nav_btn_css = """
+            QPushButton {
+                text-align: left;
+                padding: 7px 10px;
+                border-radius: 8px;
+                border: 1px solid transparent;
+                background-color: transparent;
+                color: #334155;
+                font-size: 12.5px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #f1f5f9;
+                color: #0f172a;
+            }
+            QPushButton:checked {
+                background-color: #ecfdf5;
+                color: #047857;
+                border: 1px solid #a7f3d0;
+                font-weight: 700;
+            }
+        """
+
+        for grp_title, items in groups:
+            g_lbl = QLabel(grp_title)
+            g_lbl.setStyleSheet(
+                "font-size: 10px; font-weight: 800; color: #94a3b8; "
+                "letter-spacing: 0.6px; padding: 7px 8px 2px 8px; border: none; background: transparent;"
+            )
+            nav_layout.addWidget(g_lbl)
+            for idx, label in items:
+                btn = QPushButton(label)
+                btn.setCheckable(True)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setStyleSheet(nav_btn_css)
+                btn.clicked.connect(lambda _=False, i=idx: self.select_report(i))
+                self._nav_group.addButton(btn, idx)
+                self._nav_buttons[idx] = btn
+                nav_layout.addWidget(btn)
+
+        nav_layout.addStretch()
+        nav_scroll.setWidget(nav_inner)
+        nav_outer.addWidget(nav_scroll, 1)
+        root_layout.addWidget(nav_card)
+
+        # ------------------------------------------------------------------
+        # RIGHT SIDE: Header Banner + Stacked Report Views
+        # ------------------------------------------------------------------
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(12)
+
+        hdr_card = QFrame()
+        hdr_card.setStyleSheet(
+            "QFrame { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; }"
+        )
+        hdr_l = QHBoxLayout(hdr_card)
+        hdr_l.setContentsMargins(18, 12, 18, 12)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.active_report_title = QLabel("Cash & Bank Ledgers")
+        self.active_report_title.setStyleSheet("font-size: 16px; font-weight: 800; color: #0f172a; border: none; background: transparent;")
+        self.active_report_subtitle = QLabel("Real-time cash drawer & bank book transaction register")
+        self.active_report_subtitle.setStyleSheet("font-size: 12px; color: #64748b; border: none; background: transparent;")
+        title_col.addWidget(self.active_report_title)
+        title_col.addWidget(self.active_report_subtitle)
+        hdr_l.addLayout(title_col, 1)
+
+        btn_refresh_active = QPushButton("Refresh Report")
+        btn_refresh_active.setProperty("class", "btn-secondary")
+        btn_refresh_active.setCursor(Qt.PointingHandCursor)
+        btn_refresh_active.setFixedHeight(34)
+        btn_refresh_active.clicked.connect(self._refresh_current_report)
+        hdr_l.addWidget(btn_refresh_active)
+        right_col.addWidget(hdr_card)
+
+        # Report Views (keep exact 0..9 index ordering for compatibility!)
+        self.report_stack = QStackedWidget()
+
         self.ledgers_tab = QWidget()
         self.setup_ledgers_tab()
-        self.tabs.addTab(self.ledgers_tab, "Cash & Bank Ledgers")
+        self.report_stack.addWidget(self.ledgers_tab)         # 0
 
-        # Tab 2: Inventory Profitability Report
         self.pl_tab = QWidget()
         self.setup_inventory_profit_tab()
-        self.tabs.addTab(self.pl_tab, "Inventory Profitability")
+        self.report_stack.addWidget(self.pl_tab)              # 1
 
-        # Tab 3: Exports
         self.exports_tab = QWidget()
         self.setup_exports_tab()
-        self.tabs.addTab(self.exports_tab, "Export Data Reports")
+        self.report_stack.addWidget(self.exports_tab)         # 2
 
-        # Tab 4: Customer Receivables
         self.receivables_tab = QWidget()
         self.setup_receivables_tab()
-        self.tabs.addTab(self.receivables_tab, "Customer Receivables")
+        self.report_stack.addWidget(self.receivables_tab)     # 3
 
-        # Tab 5: Supplier Payables
         self.payables_tab = QWidget()
         self.setup_payables_tab()
-        self.tabs.addTab(self.payables_tab, "Supplier Payables")
+        self.report_stack.addWidget(self.payables_tab)        # 4
 
-        # Tab 6: GST Returns
         self.gst_tab = QWidget()
         self.setup_gst_returns_tab()
-        self.tabs.addTab(self.gst_tab, "GST Returns (GSTR-1 & 2)")
+        self.report_stack.addWidget(self.gst_tab)             # 5
 
-        # Enterprise Accounting & Governance Tabs
         from ui.reports.accounting_tabs import (
             AccountingTab, FinancialStatementsTab, AgeingReportTab, AuditTrailTab
         )
         self.accounting_tab = AccountingTab()
-        self.tabs.addTab(self.accounting_tab, "Accounting & Vouchers")
+        self.report_stack.addWidget(self.accounting_tab)      # 6
 
         self.fin_stmt_tab = FinancialStatementsTab()
-        self.tabs.addTab(self.fin_stmt_tab, "Financial Statements")
+        self.report_stack.addWidget(self.fin_stmt_tab)        # 7
 
         self.ageing_tab = AgeingReportTab()
-        self.tabs.addTab(self.ageing_tab, "Receivables/Payables Ageing")
+        self.report_stack.addWidget(self.ageing_tab)          # 8
 
         self.audit_tab = AuditTrailTab()
-        self.tabs.addTab(self.audit_tab, "Audit Trail")
+        self.report_stack.addWidget(self.audit_tab)           # 9
 
-        self.tabs.currentChanged.connect(self._on_enterprise_tab_changed)
+        stack_frame = QFrame()
+        stack_frame.setStyleSheet(
+            "QFrame { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; }"
+        )
+        sf_l = QVBoxLayout(stack_frame)
+        sf_l.setContentsMargins(10, 10, 10, 10)
+        sf_l.addWidget(self.report_stack)
+        right_col.addWidget(stack_frame, 1)
 
-        layout.addWidget(self.tabs)
+        root_layout.addLayout(right_col, 1)
+
+        # Compatibility shim for dashboard.py & tests (`reports_view.tabs`)
+        self.tabs = _ReportsTabCompat(self)
+        self.select_report(0)
+
+    def select_report(self, index):
+        if index < 0 or index >= self.report_stack.count():
+            return
+        self.report_stack.setCurrentIndex(index)
+        if index in self._nav_buttons:
+            self._nav_buttons[index].setChecked(True)
+        title, sub = self._report_meta.get(index, ("Reports", ""))
+        self.active_report_title.setText(title)
+        self.active_report_subtitle.setText(sub)
+        self._on_enterprise_tab_changed(index)
+
+    def _refresh_current_report(self):
+        idx = self.report_stack.currentIndex()
+        if idx in (6, 7, 8, 9):
+            self.report_stack.widget(idx).refresh_data()
+        elif idx == 5:
+            self.fetch_gst_data()
+        else:
+            self.refresh_data()
 
     def _on_enterprise_tab_changed(self, idx):
-        w = self.tabs.widget(idx)
+        w = self.report_stack.widget(idx)
         if w in (self.accounting_tab, self.fin_stmt_tab, self.ageing_tab, self.audit_tab):
             w.refresh_data()
 
+    def _make_treasury_kpi(self, title, default_val, accent_color):
+        card = QFrame()
+        card.setStyleSheet(
+            f"QFrame {{ background-color: #f8fafc; border: 1px solid #e2e8f0; "
+            f"border-top: 3px solid {accent_color}; border-radius: 10px; }}"
+        )
+        vl = QVBoxLayout(card)
+        vl.setContentsMargins(12, 9, 12, 9)
+        vl.setSpacing(2)
+        t_lbl = QLabel(title)
+        t_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #64748b; border: none; background: transparent;")
+        v_lbl = QLabel(default_val)
+        v_lbl.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {accent_color}; border: none; background: transparent;")
+        vl.addWidget(t_lbl)
+        vl.addWidget(v_lbl)
+        return card, v_lbl
+
     def setup_ledgers_tab(self):
-        layout = QHBoxLayout(self.ledgers_tab)
-        layout.setContentsMargins(15, 15, 15, 15)
-        layout.setSpacing(15)
+        outer = QVBoxLayout(self.ledgers_tab)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(12)
+
+        # 1. Executive KPI Strip
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(12)
+        c1, self.cash_in_kpi = self._make_treasury_kpi("TOTAL CASH INFLOW", "₹0.00", "#16a34a")
+        c2, self.cash_out_kpi = self._make_treasury_kpi("TOTAL CASH OUTFLOW", "₹0.00", "#dc2626")
+        c3, self.cash_balance_lbl = self._make_treasury_kpi("CASH IN HAND BALANCE", "₹0.00", "#0f766e")
+        c4, self.bank_balance_lbl = self._make_treasury_kpi("TOTAL BANK BALANCES", "₹0.00", "#2563eb")
+        for c in (c1, c2, c3, c4):
+            kpi_row.addWidget(c, 1)
+        outer.addLayout(kpi_row)
+
+        # 2. Search / Filter Strip
+        f_row = QHBoxLayout()
+        self.ledger_search_input = QLineEdit()
+        self.ledger_search_input.setPlaceholderText("Filter ledger entries by description, bank name, or date...")
+        self.ledger_search_input.setFixedHeight(36)
+        self.ledger_search_input.textChanged.connect(self._filter_ledger_tables)
+        f_row.addWidget(self.ledger_search_input, 1)
+        outer.addLayout(f_row)
+
+        # 3. Split Cash & Bank Ledger Cards
+        layout = QHBoxLayout()
+        layout.setSpacing(14)
 
         # Left Column: Cash Book
         cash_frame = QFrame()
-        cash_frame.setProperty("class", "CardFrame")
+        cash_frame.setStyleSheet("QFrame { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; }")
         cash_layout = QVBoxLayout(cash_frame)
-        cash_layout.addWidget(QLabel("<b>Cash Book Ledger</b>"))
-        
+        cash_layout.setContentsMargins(12, 12, 12, 12)
+        cash_layout.setSpacing(8)
+
+        cash_hdr_row = QHBoxLayout()
+        c_title = QLabel("Cash Book Ledger")
+        c_title.setStyleSheet("font-size: 13.5px; font-weight: 800; color: #0f172a; border: none;")
+        self.cash_count_lbl = QLabel("0 entries")
+        self.cash_count_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #64748b; background: #f1f5f9; padding: 3px 9px; border-radius: 9px; border: none;")
+        cash_hdr_row.addWidget(c_title)
+        cash_hdr_row.addStretch()
+        cash_hdr_row.addWidget(self.cash_count_lbl)
+        cash_layout.addLayout(cash_hdr_row)
+
         self.cash_table = QTableWidget()
         self.cash_table.setColumnCount(3)
-        self.cash_table.setHorizontalHeaderLabels(["Date", "Desc / Type", "Amount (₹)"])
-        self.cash_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.cash_table.setHorizontalHeaderLabels(["Date", "Description / Particular", "Amount (₹)"])
+        self.cash_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
+        self.cash_table.setColumnWidth(0, 92)
+        self.cash_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.cash_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
+        self.cash_table.setColumnWidth(2, 115)
         self.cash_table.verticalHeader().setVisible(False)
-        cash_layout.addWidget(self.cash_table)
-        
-        self.cash_balance_lbl = QLabel("Cash in Hand: ₹0.00")
-        self.cash_balance_lbl.setStyleSheet("font-size: 14px; font-weight: bold; color: #8fd53b;")
-        cash_layout.addWidget(self.cash_balance_lbl)
-
-        layout.addWidget(cash_frame)
+        self.cash_table.verticalHeader().setDefaultSectionSize(34)
+        self.cash_table.setAlternatingRowColors(True)
+        self.cash_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.cash_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        cash_layout.addWidget(self.cash_table, 1)
+        layout.addWidget(cash_frame, 1)
 
         # Right Column: Bank Book
         bank_frame = QFrame()
-        bank_frame.setProperty("class", "CardFrame")
+        bank_frame.setStyleSheet("QFrame { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; }")
         bank_layout = QVBoxLayout(bank_frame)
-        bank_layout.addWidget(QLabel("<b>Bank Book Ledger</b>"))
-        
+        bank_layout.setContentsMargins(12, 12, 12, 12)
+        bank_layout.setSpacing(8)
+
+        bank_hdr_row = QHBoxLayout()
+        b_title = QLabel("Bank Book Ledger")
+        b_title.setStyleSheet("font-size: 13.5px; font-weight: 800; color: #0f172a; border: none;")
+        self.bank_count_lbl = QLabel("0 entries")
+        self.bank_count_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #64748b; background: #f1f5f9; padding: 3px 9px; border-radius: 9px; border: none;")
+        bank_hdr_row.addWidget(b_title)
+        bank_hdr_row.addStretch()
+        bank_hdr_row.addWidget(self.bank_count_lbl)
+        bank_layout.addLayout(bank_hdr_row)
+
         self.bank_table = QTableWidget()
         self.bank_table.setColumnCount(4)
-        self.bank_table.setHorizontalHeaderLabels(["Date", "Bank Name", "Desc / Type", "Amount (₹)"])
-        self.bank_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.bank_table.setHorizontalHeaderLabels(["Date", "Bank Account", "Description / Particular", "Amount (₹)"])
+        self.bank_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
+        self.bank_table.setColumnWidth(0, 92)
+        self.bank_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.bank_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.bank_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
+        self.bank_table.setColumnWidth(3, 115)
         self.bank_table.verticalHeader().setVisible(False)
-        bank_layout.addWidget(self.bank_table)
+        self.bank_table.verticalHeader().setDefaultSectionSize(34)
+        self.bank_table.setAlternatingRowColors(True)
+        self.bank_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.bank_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        bank_layout.addWidget(self.bank_table, 1)
+        layout.addWidget(bank_frame, 1)
 
-        self.bank_balance_lbl = QLabel("Total Bank Balances: ₹0.00")
-        self.bank_balance_lbl.setStyleSheet("font-size: 14px; font-weight: bold; color: #3b82f6;")
-        bank_layout.addWidget(self.bank_balance_lbl)
+        outer.addLayout(layout, 1)
 
-        layout.addWidget(bank_frame)
+    def _filter_ledger_tables(self):
+        q = self.ledger_search_input.text().strip().lower() if hasattr(self, "ledger_search_input") else ""
+        for tbl in (self.cash_table, self.bank_table):
+            for r in range(tbl.rowCount()):
+                row_txt = " ".join((tbl.item(r, c).text() if tbl.item(r, c) else "") for c in range(tbl.columnCount())).lower()
+                tbl.setRowHidden(r, bool(q and q not in row_txt))
 
     def setup_inventory_profit_tab(self):
         from PySide6.QtWidgets import QGridLayout
@@ -632,29 +901,41 @@ class ReportsView(QWidget):
         session = Session()
         try:
             # 1. Populate Cash Ledger
-            cash_tx = session.query(CashTransaction).order_by(CashTransaction.date.desc()).all()
+            cash_tx = session.query(CashTransaction).order_by(CashTransaction.date.desc(), CashTransaction.id.desc()).all()
             self.cash_table.setRowCount(len(cash_tx))
             total_cash_in = 0.0
             total_cash_out = 0.0
+            in_color = QColor("#15803d")
+            out_color = QColor("#dc2626")
             for i, tx in enumerate(cash_tx):
                 self.cash_table.setItem(i, 0, QTableWidgetItem(tx.date.strftime("%Y-%m-%d")))
                 self.cash_table.setItem(i, 1, QTableWidgetItem(tx.description))
                 
                 prefix = "+" if tx.transaction_type == 'in' else "-"
                 amt_item = QTableWidgetItem(f"{prefix} ₹{format_inr(tx.amount)}")
+                amt_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if tx.transaction_type == 'in':
-                    amt_item.setForeground(Qt.green)
+                    amt_item.setForeground(in_color)
                     total_cash_in += tx.amount
                 else:
-                    amt_item.setForeground(Qt.red)
+                    amt_item.setForeground(out_color)
                     total_cash_out += tx.amount
                 self.cash_table.setItem(i, 2, amt_item)
             
             cash_balance = total_cash_in - total_cash_out
-            self.cash_balance_lbl.setText(f"Cash in Hand: ₹{format_inr(cash_balance)}")
+            if hasattr(self, "cash_in_kpi"):
+                self.cash_in_kpi.setText(f"₹{format_inr(total_cash_in)}")
+            if hasattr(self, "cash_out_kpi"):
+                self.cash_out_kpi.setText(f"₹{format_inr(total_cash_out)}")
+            if hasattr(self, "cash_count_lbl"):
+                self.cash_count_lbl.setText(f"{len(cash_tx)} entries")
+
+            bal_color = "#15803d" if cash_balance >= 0 else "#dc2626"
+            self.cash_balance_lbl.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {bal_color}; border: none; background: transparent;")
+            self.cash_balance_lbl.setText(f"₹{format_inr(cash_balance)}")
 
             # 2. Populate Bank Ledger
-            bank_tx = session.query(BankTransaction).order_by(BankTransaction.date.desc()).all()
+            bank_tx = session.query(BankTransaction).order_by(BankTransaction.date.desc(), BankTransaction.id.desc()).all()
             self.bank_table.setRowCount(len(bank_tx))
             for i, tx in enumerate(bank_tx):
                 self.bank_table.setItem(i, 0, QTableWidgetItem(tx.date.strftime("%Y-%m-%d")))
@@ -663,15 +944,22 @@ class ReportsView(QWidget):
                 
                 prefix = "+" if tx.transaction_type == 'deposit' else "-"
                 amt_item = QTableWidgetItem(f"{prefix} ₹{format_inr(tx.amount)}")
+                amt_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if tx.transaction_type == 'deposit':
-                    amt_item.setForeground(Qt.green)
+                    amt_item.setForeground(in_color)
                 else:
-                    amt_item.setForeground(Qt.red)
+                    amt_item.setForeground(out_color)
                 self.bank_table.setItem(i, 3, amt_item)
 
+            if hasattr(self, "bank_count_lbl"):
+                self.bank_count_lbl.setText(f"{len(bank_tx)} entries")
             banks = session.query(BankAccount).all()
             total_bank_balance = sum(b.balance for b in banks)
-            self.bank_balance_lbl.setText(f"Total Bank Balances: ₹{format_inr(total_bank_balance)}")
+            b_color = "#2563eb" if total_bank_balance >= 0 else "#dc2626"
+            self.bank_balance_lbl.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {b_color}; border: none; background: transparent;")
+            self.bank_balance_lbl.setText(f"₹{format_inr(total_bank_balance)}")
+            if hasattr(self, "_filter_ledger_tables"):
+                self._filter_ledger_tables()
 
             # 3. Populate Profitability Report
             if hasattr(self, 'pl_date_filter_combo'):

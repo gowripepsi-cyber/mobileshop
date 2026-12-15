@@ -7,9 +7,10 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QTabWidget, QDateEdit,
     QComboBox, QLineEdit, QDoubleSpinBox, QDialog, QFormLayout, QMessageBox,
-    QFileDialog, QFrame, QSplitter
+    QFileDialog, QFrame, QSplitter, QAbstractItemView
 )
 from PySide6.QtCore import Qt, QDate
+from PySide6.QtGui import QColor, QFont
 from sqlalchemy.orm import joinedload
 
 from database import Session, validate_period_open, record_audit_log
@@ -24,6 +25,26 @@ from utils.accounting import (
     compute_aging_report
 )
 from utils.formatters import format_inr, calculate_gst_line, effective_sale_tax_mode
+
+
+def _style_exec_table(tbl):
+    tbl.verticalHeader().setVisible(False)
+    tbl.verticalHeader().setDefaultSectionSize(34)
+    tbl.setAlternatingRowColors(True)
+    tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+
+
+def _right_item(text, bold=False, color=None):
+    it = QTableWidgetItem(text)
+    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    if bold:
+        f = it.font()
+        f.setBold(True)
+        it.setFont(f)
+    if color:
+        it.setForeground(QColor(color))
+    return it
 
 
 def _get_shop_info(session):
@@ -557,7 +578,7 @@ class AccountingTab(QWidget):
         self.coa_table = QTableWidget(0, 4)
         self.coa_table.setHorizontalHeaderLabels(["Code", "Account Name", "Type", "Opening (₹)"])
         self.coa_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.coa_table.verticalHeader().setVisible(False)
+        _style_exec_table(self.coa_table)
         coa_l.addWidget(self.coa_table)
         splitter.addWidget(coa_box)
 
@@ -569,15 +590,14 @@ class AccountingTab(QWidget):
         self.jv_table = QTableWidget(0, 5)
         self.jv_table.setHorizontalHeaderLabels(["Voucher No", "Date", "Type", "Ref", "Narration"])
         self.jv_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
-        self.jv_table.verticalHeader().setVisible(False)
-        self.jv_table.setSelectionBehavior(QTableWidget.SelectRows)
+        _style_exec_table(self.jv_table)
         self.jv_table.itemSelectionChanged.connect(self.load_selected_lines)
         jv_l.addWidget(self.jv_table, 2)
 
         self.lines_table = QTableWidget(0, 4)
         self.lines_table.setHorizontalHeaderLabels(["Code", "Account", "Debit (₹)", "Credit (₹)"])
         self.lines_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.lines_table.verticalHeader().setVisible(False)
+        _style_exec_table(self.lines_table)
         jv_l.addWidget(self.lines_table, 1)
         splitter.addWidget(jv_box)
         splitter.setSizes([380, 620])
@@ -700,24 +720,27 @@ class FinancialStatementsTab(QWidget):
         layout.setSpacing(10)
 
         bar = QHBoxLayout()
+        bar.setSpacing(8)
         bar.addWidget(QLabel("From:"))
         self.from_dt = QDateEdit(QDate.currentDate().addMonths(-1))
         self.from_dt.setCalendarPopup(True)
         self.from_dt.setDisplayFormat("yyyy-MM-dd")
+        self.from_dt.setFixedWidth(122)
         bar.addWidget(self.from_dt)
-        bar.addWidget(QLabel("To / As Of:"))
+        bar.addWidget(QLabel("To:"))
         self.to_dt = QDateEdit(QDate.currentDate())
         self.to_dt.setCalendarPopup(True)
         self.to_dt.setDisplayFormat("yyyy-MM-dd")
+        self.to_dt.setFixedWidth(122)
         bar.addWidget(self.to_dt)
 
-        btn_gen = QPushButton("Generate Statements")
+        btn_gen = QPushButton("Generate")
         btn_gen.setProperty("class", "btn-primary")
         btn_gen.clicked.connect(self.refresh_data)
-        btn_pdf = QPushButton("Export Current Tab PDF")
+        btn_pdf = QPushButton("Export PDF")
         btn_pdf.setProperty("class", "btn-secondary")
         btn_pdf.clicked.connect(self.export_current_pdf)
-        btn_xls = QPushButton("Export All Excel")
+        btn_xls = QPushButton("Export Excel")
         btn_xls.setProperty("class", "btn-success")
         btn_xls.clicked.connect(self.export_all_excel)
 
@@ -727,21 +750,53 @@ class FinancialStatementsTab(QWidget):
         bar.addStretch()
         layout.addLayout(bar)
 
+        def _make_fs_kpi(title, val, accent):
+            card = QFrame()
+            card.setStyleSheet(
+                f"QFrame {{ background-color: #f8fafc; border: 1px solid #e2e8f0; "
+                f"border-top: 3px solid {accent}; border-radius: 10px; }}"
+            )
+            vl = QVBoxLayout(card)
+            vl.setContentsMargins(12, 8, 12, 8)
+            vl.setSpacing(2)
+            t = QLabel(title)
+            t.setStyleSheet("font-size: 10.5px; font-weight: 700; color: #64748b; border: none;")
+            v = QLabel(val)
+            v.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {accent}; border: none;")
+            vl.addWidget(t)
+            vl.addWidget(v)
+            return card, v
+
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        kc1, self.fs_rev_lbl = _make_fs_kpi("TRADING REVENUE", "₹0.00", "#2563eb")
+        kc2, self.fs_gp_lbl = _make_fs_kpi("GROSS PROFIT", "₹0.00", "#0f766e")
+        kc3, self.fs_np_lbl = _make_fs_kpi("NET PROFIT / LOSS", "₹0.00", "#16a34a")
+        kc4, self.fs_tb_lbl = _make_fs_kpi("TRIAL BALANCE", "PENDING", "#475569")
+        for kc in (kc1, kc2, kc3, kc4):
+            kpi_row.addWidget(kc, 1)
+        layout.addLayout(kpi_row)
+
         self.subtabs = QTabWidget()
 
         self.tb_table = QTableWidget(0, 6)
         self.tb_table.setHorizontalHeaderLabels(["Code", "Account", "Type", "Period Dr (₹)", "Period Cr (₹)", "Closing (Dr/Cr)"])
         self.tb_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        _style_exec_table(self.tb_table)
         self.subtabs.addTab(self.tb_table, "Trial Balance")
 
         self.pl_table = QTableWidget(0, 2)
         self.pl_table.setHorizontalHeaderLabels(["Particulars", "Amount (₹)"])
         self.pl_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.subtabs.addTab(self.pl_table, "Profit & Loss Statement")
+        self.pl_table.setColumnWidth(1, 180)
+        _style_exec_table(self.pl_table)
+        self.subtabs.addTab(self.pl_table, "Profit && Loss")
 
         self.bs_table = QTableWidget(0, 3)
         self.bs_table.setHorizontalHeaderLabels(["Category", "Particulars", "Amount (₹)"])
         self.bs_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.bs_table.setColumnWidth(2, 180)
+        _style_exec_table(self.bs_table)
         self.subtabs.addTab(self.bs_table, "Balance Sheet")
 
         layout.addWidget(self.subtabs, 1)
@@ -759,56 +814,93 @@ class FinancialStatementsTab(QWidget):
                 self.tb_table.setItem(i, 0, QTableWidgetItem(r["code"]))
                 self.tb_table.setItem(i, 1, QTableWidgetItem(r["name"]))
                 self.tb_table.setItem(i, 2, QTableWidgetItem(r["account_type"]))
-                self.tb_table.setItem(i, 3, QTableWidgetItem(format_inr(r["period_dr"])))
-                self.tb_table.setItem(i, 4, QTableWidgetItem(format_inr(r["period_cr"])))
-                self.tb_table.setItem(i, 5, QTableWidgetItem(c_txt))
+                self.tb_table.setItem(i, 3, _right_item(format_inr(r["period_dr"])))
+                self.tb_table.setItem(i, 4, _right_item(format_inr(r["period_cr"])))
+                self.tb_table.setItem(i, 5, _right_item(c_txt, bold=True))
             tr = len(rows)
-            self.tb_table.setItem(tr, 1, QTableWidgetItem("TOTAL TRIAL BALANCE"))
-            self.tb_table.setItem(tr, 3, QTableWidgetItem(format_inr(tb["total_closing_dr"])))
-            self.tb_table.setItem(tr, 4, QTableWidgetItem(format_inr(tb["total_closing_cr"])))
-            self.tb_table.setItem(tr, 5, QTableWidgetItem("BALANCED" if tb["is_balanced"] else "UNBALANCED"))
+            tot_lbl = QTableWidgetItem("TOTAL TRIAL BALANCE")
+            f_b = tot_lbl.font()
+            f_b.setBold(True)
+            tot_lbl.setFont(f_b)
+            self.tb_table.setItem(tr, 1, tot_lbl)
+            self.tb_table.setItem(tr, 3, _right_item(format_inr(tb["total_closing_dr"]), bold=True))
+            self.tb_table.setItem(tr, 4, _right_item(format_inr(tb["total_closing_cr"]), bold=True))
+            status_txt = "BALANCED" if tb["is_balanced"] else "UNBALANCED"
+            self.tb_table.setItem(tr, 5, _right_item(status_txt, bold=True, color="#15803d" if tb["is_balanced"] else "#dc2626"))
+            for c in range(6):
+                it = self.tb_table.item(tr, c)
+                if it:
+                    it.setBackground(QColor("#f1f5f9"))
 
             pl = compute_profit_and_loss(session, f_dt, t_dt)
             pl_rows = [
-                ("Gross Sales Revenue (Excl. GST)", pl["gross_sales"]),
-                ("Less: Sales Returns / Credit Notes", -pl["sales_returns"]),
-                ("Net Sales", pl["net_sales"]),
-                ("Service & Repair Revenue", pl["service_income"]),
-                ("Other Direct Income", pl["other_income"]),
-                ("TOTAL TRADING REVENUE", pl["total_revenue"]),
-                ("Gross Purchases (Excl. GST)", pl["gross_purchases"]),
-                ("Less: Purchase Returns / Debit Notes", -pl["purchase_returns"]),
-                ("Net Purchases / Direct Cost", pl["net_purchases"]),
-                ("GROSS PROFIT", pl["gross_profit"]),
-                ("Less: Operating Expenses", pl["operating_expenses"]),
-                ("Less: Staff Salaries & Payouts", pl["salary_expenses"]),
-                ("Less: Inventory Shrinkage / Adjustments", pl["stock_shrinkage"]),
-                ("NET PROFIT / (LOSS)", pl["net_profit"]),
+                ("Gross Sales Revenue (Excl. GST)", pl["gross_sales"], False),
+                ("Less: Sales Returns / Credit Notes", -pl["sales_returns"], False),
+                ("Net Sales", pl["net_sales"], False),
+                ("Service & Repair Revenue", pl["service_income"], False),
+                ("Other Direct Income", pl["other_income"], False),
+                ("TOTAL TRADING REVENUE", pl["total_revenue"], True),
+                ("Gross Purchases (Excl. GST)", pl["gross_purchases"], False),
+                ("Less: Purchase Returns / Debit Notes", -pl["purchase_returns"], False),
+                ("Net Purchases / Direct Cost", pl["net_purchases"], False),
+                ("GROSS PROFIT", pl["gross_profit"], True),
+                ("Less: Operating Expenses", pl["operating_expenses"], False),
+                ("Less: Staff Salaries & Payouts", pl["salary_expenses"], False),
+                ("Less: Inventory Shrinkage / Adjustments", pl["stock_shrinkage"], False),
+                ("NET PROFIT / (LOSS)", pl["net_profit"], True),
             ]
             self.pl_table.setRowCount(len(pl_rows))
-            for i, (lbl, val) in enumerate(pl_rows):
-                self.pl_table.setItem(i, 0, QTableWidgetItem(lbl))
-                self.pl_table.setItem(i, 1, QTableWidgetItem(f"₹{format_inr(val)}"))
+            for i, (lbl, val, is_hdr) in enumerate(pl_rows):
+                it_l = QTableWidgetItem(lbl)
+                it_v = _right_item(f"₹{format_inr(val)}", bold=is_hdr, color=("#15803d" if val >= 0 else "#dc2626") if is_hdr else None)
+                if is_hdr:
+                    f = it_l.font()
+                    f.setBold(True)
+                    it_l.setFont(f)
+                    it_l.setBackground(QColor("#f1f5f9"))
+                    it_v.setBackground(QColor("#f1f5f9"))
+                self.pl_table.setItem(i, 0, it_l)
+                self.pl_table.setItem(i, 1, it_v)
 
             bs = compute_balance_sheet(session, t_dt)
             bs_rows = [
-                ("Asset", "Cash in Hand", bs["cash_balance"]),
-                ("Asset", "Bank Balances", bs["bank_balance"]),
-                ("Asset", "Accounts Receivable (Customers)", bs["receivables"]),
-                ("Asset", "Closing Inventory Valuation", bs["inventory_value"]),
-                ("Asset", "GST Input Credit (Net Asset)", bs["gst_itc_asset"]),
-                ("TOTAL", "TOTAL ASSETS", bs["total_assets"]),
-                ("Liability", "Accounts Payable (Suppliers)", bs["payables"]),
-                ("Liability", "Net GST Output Liability", bs["gst_payable"]),
-                ("TOTAL", "TOTAL LIABILITIES", bs["total_liabilities"]),
-                ("Equity", "Current Period Net Profit / (Loss)", bs["net_profit"]),
-                ("Equity", "Owner Equity & Retained Reserves", bs["equity_and_reserves"]),
+                ("Asset", "Cash in Hand", bs["cash_balance"], False),
+                ("Asset", "Bank Balances", bs["bank_balance"], False),
+                ("Asset", "Accounts Receivable (Customers)", bs["receivables"], False),
+                ("Asset", "Closing Inventory Valuation", bs["inventory_value"], False),
+                ("Asset", "GST Input Credit (Net Asset)", bs["gst_itc_asset"], False),
+                ("TOTAL", "TOTAL ASSETS", bs["total_assets"], True),
+                ("Liability", "Accounts Payable (Suppliers)", bs["payables"], False),
+                ("Liability", "Net GST Output Liability", bs["gst_payable"], False),
+                ("TOTAL", "TOTAL LIABILITIES", bs["total_liabilities"], True),
+                ("Equity", "Current Period Net Profit / (Loss)", bs["net_profit"], False),
+                ("Equity", "Owner Equity & Retained Reserves", bs["equity_and_reserves"], True),
             ]
             self.bs_table.setRowCount(len(bs_rows))
-            for i, (cat, lbl, val) in enumerate(bs_rows):
-                self.bs_table.setItem(i, 0, QTableWidgetItem(cat))
-                self.bs_table.setItem(i, 1, QTableWidgetItem(lbl))
-                self.bs_table.setItem(i, 2, QTableWidgetItem(f"₹{format_inr(val)}"))
+            for i, (cat, lbl, val, is_hdr) in enumerate(bs_rows):
+                it_c = QTableWidgetItem(cat)
+                it_l = QTableWidgetItem(lbl)
+                it_v = _right_item(f"₹{format_inr(val)}", bold=is_hdr)
+                if is_hdr:
+                    for it in (it_c, it_l):
+                        f = it.font()
+                        f.setBold(True)
+                        it.setFont(f)
+                        it.setBackground(QColor("#f1f5f9"))
+                    it_v.setBackground(QColor("#f1f5f9"))
+                self.bs_table.setItem(i, 0, it_c)
+                self.bs_table.setItem(i, 1, it_l)
+                self.bs_table.setItem(i, 2, it_v)
+
+            if hasattr(self, "fs_rev_lbl"):
+                self.fs_rev_lbl.setText(f"₹{format_inr(pl['total_revenue'])}")
+                self.fs_gp_lbl.setText(f"₹{format_inr(pl['gross_profit'])}")
+                np_c = "#15803d" if pl["net_profit"] >= 0 else "#dc2626"
+                self.fs_np_lbl.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {np_c}; border: none;")
+                self.fs_np_lbl.setText(f"₹{format_inr(pl['net_profit'])}")
+                tb_c = "#15803d" if tb["is_balanced"] else "#dc2626"
+                self.fs_tb_lbl.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {tb_c}; border: none;")
+                self.fs_tb_lbl.setText("✓ BALANCED" if tb["is_balanced"] else "UNBALANCED")
             session.commit()
         finally:
             session.close()
@@ -893,7 +985,7 @@ class AgeingReportTab(QWidget):
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(["Party Name", "Mobile", "0-30 Days", "31-60 Days", "61-90 Days", "90+ Days", "Total Open (₹)"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table.verticalHeader().setVisible(False)
+        _style_exec_table(self.table)
         layout.addWidget(self.table, 1)
 
     def refresh_data(self):
@@ -906,11 +998,11 @@ class AgeingReportTab(QWidget):
             for i, r in enumerate(rows):
                 self.table.setItem(i, 0, QTableWidgetItem(r["name"]))
                 self.table.setItem(i, 1, QTableWidgetItem(r["mobile"] or "-"))
-                self.table.setItem(i, 2, QTableWidgetItem(format_inr(r["0_30"])))
-                self.table.setItem(i, 3, QTableWidgetItem(format_inr(r["31_60"])))
-                self.table.setItem(i, 4, QTableWidgetItem(format_inr(r["61_90"])))
-                self.table.setItem(i, 5, QTableWidgetItem(format_inr(r["90_plus"])))
-                self.table.setItem(i, 6, QTableWidgetItem(format_inr(r["total"])))
+                self.table.setItem(i, 2, _right_item(format_inr(r["0_30"])))
+                self.table.setItem(i, 3, _right_item(format_inr(r["31_60"])))
+                self.table.setItem(i, 4, _right_item(format_inr(r["61_90"])))
+                self.table.setItem(i, 5, _right_item(format_inr(r["90_plus"]), color="#dc2626" if r["90_plus"] > 0 else None))
+                self.table.setItem(i, 6, _right_item(format_inr(r["total"]), bold=True))
         finally:
             session.close()
 
@@ -965,7 +1057,7 @@ class AuditTrailTab(QWidget):
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["Timestamp", "User", "Action", "Entity", "ID", "Summary"])
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
-        self.table.verticalHeader().setVisible(False)
+        _style_exec_table(self.table)
         layout.addWidget(self.table, 1)
 
     def refresh_data(self):
