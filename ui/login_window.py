@@ -2,8 +2,8 @@ import datetime
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, 
                              QMessageBox, QCheckBox, QFrame, QGraphicsDropShadowEffect, QComboBox)
 from PySide6.QtCore import Qt, QTimer, QEvent
-from PySide6.QtGui import QColor
-from database import Session, User, get_hash, Setting, load_companies_registry, switch_company_db, is_login_company_controls_enabled
+from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from database import Session, User, get_hash, Setting, load_companies_registry, switch_company_db, is_login_company_controls_enabled, set_login_company_controls_enabled
 from utils.ui_helpers import setup_password_toggle
 
 class LoginWindow(QDialog):
@@ -231,6 +231,19 @@ class LoginWindow(QDialog):
 
         # Intercept Enter on remember_cb to advance to login_btn
         self.remember_cb.installEventFilter(self)
+
+        # Toggle company selector + "+ New Company" visibility via F6
+        self.company_toggle_shortcut = QShortcut(QKeySequence(Qt.Key_F6), self)
+        self.company_toggle_shortcut.activated.connect(self.toggle_company_controls)
+
+    def toggle_company_controls(self):
+        new_state = not self.company_combo.isVisible()
+        set_login_company_controls_enabled(new_state)
+        self.company_combo.setVisible(new_state)
+        self.new_company_btn.setVisible(new_state)
+        self.setFixedSize(510, 490 if new_state else 445)
+        if not new_state and not self.username_input.hasFocus():
+            self.username_input.setFocus()
 
     # Window Dragging for Frameless Dialog
     def mousePressEvent(self, event):
