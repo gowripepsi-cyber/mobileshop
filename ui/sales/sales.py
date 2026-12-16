@@ -571,6 +571,13 @@ class SalesView(QWidget):
         self.save_bottom_btn.clicked.connect(self.save_sales_invoice)
         summary_bar.addWidget(self.save_bottom_btn)
 
+        self.whatsapp_btn = QPushButton("📱 WhatsApp")
+        self.whatsapp_btn.setToolTip("Share invoice summary to customer on WhatsApp")
+        self.whatsapp_btn.setStyleSheet("min-height: 36px; padding: 0px 12px; font-weight: bold; border-radius: 6px; background-color: #dcfce7; color: #166534; border: 1px solid #86efac;")
+        self.whatsapp_btn.setCursor(Qt.PointingHandCursor)
+        self.whatsapp_btn.clicked.connect(self.share_invoice_whatsapp)
+        summary_bar.addWidget(self.whatsapp_btn)
+
         self.cancel_bottom_btn = QPushButton("Cancel Edit")
         self.cancel_bottom_btn.setProperty("class", "btn-secondary")
         self.cancel_bottom_btn.setStyleSheet("min-height: 36px; padding: 0px 14px; font-weight: bold; border-radius: 6px;")
@@ -918,7 +925,7 @@ class SalesView(QWidget):
 
             if hasattr(self, 'pdf_copies_combo'):
                 pref_copies = _get_pref('sales_pdf_copies', 'both')
-                if pref_copies not in ('both', 'original'):
+                if pref_copies not in ('both', 'original', 'thermal'):
                     pref_copies = 'both'
                 self.pdf_copies_combo.blockSignals(True)
                 pc_idx = self.pdf_copies_combo.findData(pref_copies)
@@ -1073,11 +1080,22 @@ class SalesView(QWidget):
             
         found_product = None
         for p in self.products_cache.values():
-            if p.product_code and p.product_code.strip() == code:
+            p_code = (p.product_code or "").strip()
+            p_bar = (getattr(p, "barcode", "") or "").strip()
+            if p_code == code or (p_bar and p_bar == code):
                 found_product = p
                 break
+        if not found_product:
+            from models import ProductSerial
+            sess_sn = Session()
+            try:
+                ps = sess_sn.query(ProductSerial).filter_by(serial_no=code, status="InStock").first()
+                if ps and ps.product_id in self.products_cache:
+                    found_product = self.products_cache[ps.product_id]
+            finally:
+                sess_sn.close()
         if found_product:
-            code_val = found_product.product_code or ""
+            code_val = code if code != (found_product.barcode or "").strip() else (found_product.product_code or code)
             self.product_code_input.setText(code_val)
             QTimer.singleShot(0, lambda: self.product_code_input.setText(code_val))
             self.product_combo.select_product_id(found_product.id)
@@ -1136,15 +1154,22 @@ class SalesView(QWidget):
             self._save_setting('sales_gst_checked', 'true' if self.gst_enabled_checkbox.isChecked() else 'false')
         self.apply_gst_visibility()
 
+    def _is_gst_active(self):
+        globally_enabled = getattr(self, 'gst_globally_enabled', False)
+        is_editing_gst = bool(getattr(self, 'editing_sales_id', None) and self.gst_enabled_checkbox.isChecked())
+        return (globally_enabled or is_editing_gst) and self.gst_enabled_checkbox.isChecked()
+
     def apply_gst_visibility(self):
         globally_enabled = getattr(self, 'gst_globally_enabled', False)
-        
-        self.gst_enabled_label.setVisible(globally_enabled)
-        self.gst_enabled_checkbox.setVisible(globally_enabled)
+        is_editing_gst = bool(getattr(self, 'editing_sales_id', None) and self.gst_enabled_checkbox.isChecked())
+        show_gst_controls = globally_enabled or is_editing_gst
+
+        self.gst_enabled_label.setVisible(show_gst_controls)
+        self.gst_enabled_checkbox.setVisible(show_gst_controls)
         if hasattr(self, 'gst_top_container'):
-            self.gst_top_container.setVisible(globally_enabled)
-        
-        gst_active = globally_enabled and self.gst_enabled_checkbox.isChecked()
+            self.gst_top_container.setVisible(show_gst_controls)
+
+        gst_active = self._is_gst_active()
         tax_mode = self.current_tax_mode()
         
         if hasattr(self, 'tax_mode_label'):
@@ -1230,7 +1255,7 @@ class SalesView(QWidget):
             )
             return
 
-        gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
+        gst_active = self._is_gst_active()
         gst_type = self.gst_type_combo.currentText() if hasattr(self, 'gst_type_combo') else "CGST+SGST"
         tax_mode = self.current_tax_mode()
         if gst_active:
@@ -1259,13 +1284,15 @@ class SalesView(QWidget):
                 if item["product_id"] == prod_id:
                     current_added_base_qty += item.get("base_qty", item["qty"])
 
+            sel_godown_id = self.godown_combo.currentData() if hasattr(self, 'godown_combo') else None
             original_allocated_base = 0.0
             if self.editing_sales_id:
-                old_items = session.query(SalesItem).filter_by(sales_id=self.editing_sales_id, product_id=prod_id).all()
-                for old_item in old_items:
-                    original_allocated_base += (old_item.base_qty if old_item.base_qty is not None else old_item.qty)
+                orig_sale = session.query(SalesMaster).get(self.editing_sales_id)
+                if orig_sale and orig_sale.godown_id == sel_godown_id:
+                    old_items = session.query(SalesItem).filter_by(sales_id=self.editing_sales_id, product_id=prod_id).all()
+                    for old_item in old_items:
+                        original_allocated_base += (old_item.base_qty if old_item.base_qty is not None else old_item.qty)
 
-            sel_godown_id = self.godown_combo.currentData() if hasattr(self, 'godown_combo') else None
             loc_stock = get_location_stock(session, sel_godown_id, prod_id)
             effective_stock = loc_stock + original_allocated_base
             if (current_added_base_qty + requested_base_qty) > effective_stock:
@@ -1352,7 +1379,7 @@ class SalesView(QWidget):
         self.update_table()
 
     def update_table(self):
-        gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
+        gst_active = self._is_gst_active()
         gst_type = self.gst_type_combo.currentText() if hasattr(self, 'gst_type_combo') else "CGST+SGST"
         tax_mode = self.current_tax_mode()
         self.table.setRowCount(len(self.invoice_items))
@@ -1399,7 +1426,7 @@ class SalesView(QWidget):
         self.update_summary()
 
     def _compute_totals(self):
-        gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
+        gst_active = self._is_gst_active()
         gst_type = self.gst_type_combo.currentText() if hasattr(self, 'gst_type_combo') else "CGST+SGST"
         tax_mode = self.current_tax_mode()
         taxable_amount = 0.0
@@ -1621,9 +1648,31 @@ class SalesView(QWidget):
                     session.flush()
                 cust_id = default_cust.id
 
-            # Customer Credit Limit Control
+            # Customer Credit Limit & Overdue Terms Control
             cust_obj = session.query(Customer).get(cust_id)
             if cust_obj and balance > 0:
+                c_days = int(getattr(cust_obj, "credit_days", 0) or 0)
+                if c_days > 0:
+                    cutoff_dt = bill_date - datetime.timedelta(days=c_days)
+                    overdue_inv = session.query(SalesMaster).filter(
+                        SalesMaster.customer_id == cust_id,
+                        SalesMaster.balance_receivable > 0.01,
+                        SalesMaster.date < cutoff_dt,
+                    ).first()
+                    if overdue_inv:
+                        ans_od = QMessageBox.question(
+                            self,
+                            "Overdue Credit Terms",
+                            f"Customer '{cust_obj.name}' has an overdue invoice '{overdue_inv.invoice_number}' "
+                            f"from {overdue_inv.date} (terms: {c_days} days, due ₹{format_inr(overdue_inv.balance_receivable)}).\n\n"
+                            "Allow credit sale anyway?",
+                            QMessageBox.Yes | QMessageBox.No,
+                            QMessageBox.No,
+                        )
+                        if ans_od != QMessageBox.Yes:
+                            session.close()
+                            return
+
                 c_limit = float(getattr(cust_obj, "credit_limit", 0.0) or 0.0)
                 if c_limit > 0:
                     prev_bal = 0.0
@@ -1647,6 +1696,13 @@ class SalesView(QWidget):
                             return
 
             dispatch_godown_id = self.godown_combo.currentData()
+            pay_mode = self.pay_mode_combo.currentText()
+            bank_id = self.bank_combo.currentData() if pay_mode == "Bank" else None
+            if pay_mode == "Bank" and paid > 0:
+                if not bank_id or not session.query(BankAccount).get(bank_id):
+                    QMessageBox.warning(self, "Bank Required", "Please select a valid Bank Account.")
+                    session.close()
+                    return
 
             if self.editing_sales_id:
                 # 1. Fetch existing invoice
@@ -1655,6 +1711,18 @@ class SalesView(QWidget):
                     QMessageBox.warning(self, "Error", "Invoice to update was not found.")
                     session.close()
                     return
+                from models import SalesReturnMaster, Payment
+                linked_ret = session.query(SalesReturnMaster).filter_by(sales_id=sale.id).first()
+                if linked_ret:
+                    QMessageBox.warning(self, "Cannot Edit", f"Cannot edit invoice '{sale.invoice_number}' because Credit Note '{linked_ret.return_number}' references it.")
+                    session.close()
+                    return
+                installment_paid = sum(float(p.amount or 0.0) for p in session.query(Payment).filter_by(sales_id=sale.id).all())
+                if paid + installment_paid > total + 0.001:
+                    QMessageBox.warning(self, "Invalid Payment", f"Paid (₹{format_inr(paid)}) + collected installments (₹{format_inr(installment_paid)}) exceed invoice total (₹{format_inr(total)})!")
+                    session.close()
+                    return
+                balance = max(0.0, round(total - paid - installment_paid, 2))
 
                 # 2. Revert Old Stock
                 for item in sale.items:
@@ -1832,8 +1900,13 @@ class SalesView(QWidget):
                 if sn_val:
                     from models import ProductSerial
                     for raw_sn in [s.strip() for s in str(sn_val).replace(";", ",").split(",") if s.strip()]:
-                        ps = session.query(ProductSerial).filter_by(serial_no=raw_sn).first()
+                        ps = session.query(ProductSerial).filter_by(product_id=item["product_id"], serial_no=raw_sn).first()
                         if ps:
+                            if ps.status in ("Sold", "Defective"):
+                                QMessageBox.warning(self, "Serial Already Used", f"Serial '{raw_sn}' has status '{ps.status}' and cannot be sold.")
+                                session.rollback()
+                                session.close()
+                                return
                             ps.status = "Sold"
                             ps.sales_id = sale.id
 
@@ -2292,7 +2365,12 @@ class SalesView(QWidget):
                 session.close()
                 return
 
-            from models import ProductSerial
+            from models import ProductSerial, SalesReturnMaster
+            linked_ret = session.query(SalesReturnMaster).filter_by(sales_id=sale.id).first()
+            if linked_ret:
+                QMessageBox.warning(self, "Cannot Delete", f"Cannot delete invoice '{sale.invoice_number}' because Credit Note '{linked_ret.return_number}' is linked to it.")
+                session.close()
+                return
             for ps in session.query(ProductSerial).filter_by(sales_id=sale.id).all():
                 ps.status = "InStock"
                 ps.sales_id = None
@@ -2338,6 +2416,7 @@ class SalesView(QWidget):
                     if bank:
                         bank.balance -= tx.amount
                     session.delete(tx)
+                delete_journal_voucher(session, "payment", p_rec.id)
                 session.delete(p_rec)
 
             # Delete SalesMaster (which cascades to delete SalesItems)
@@ -2537,6 +2616,46 @@ class SalesView(QWidget):
             generate_thermal_sales_pdf(th_inv, th_items, shop_info, output_path)
         else:
             generate_sales_pdf(pdf_data, output_path)
+
+    def share_invoice_whatsapp(self):
+        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtCore import QUrl
+        from urllib.parse import quote
+        inv_no = self.invoice_input.text().strip() or "Draft"
+        cust_id = self.customer_combo.currentData() if hasattr(self, 'customer_combo') else None
+        phone = ""
+        cust_name = self.customer_combo.currentText() if hasattr(self, 'customer_combo') else "Customer"
+        shop_name = "Shop"
+        session = Session()
+        try:
+            s_row = session.query(Setting).filter_by(key='shop_name').first()
+            if s_row and s_row.value:
+                shop_name = s_row.value
+            if cust_id:
+                c_obj = session.query(Customer).get(cust_id)
+                if c_obj:
+                    cust_name = c_obj.name or cust_name
+                    digits = "".join(ch for ch in (c_obj.mobile or "") if ch.isdigit())
+                    if len(digits) == 10:
+                        phone = "91" + digits
+                    elif len(digits) >= 11:
+                        phone = digits
+        finally:
+            session.close()
+
+        _, _, _, _, _, _, _, _, total = self._compute_totals()
+        paid = self.paid_input.value() if hasattr(self, 'paid_input') else 0.0
+        bal = max(0.0, total - paid)
+        msg = (
+            f"Hello {cust_name},\n"
+            f"Thank you for shopping with {shop_name}!\n"
+            f"Invoice No: {inv_no}\n"
+            f"Total: Rs. {total:,.2f}\n"
+            f"Paid: Rs. {paid:,.2f}\n"
+            f"Balance Due: Rs. {bal:,.2f}"
+        )
+        base_url = f"https://wa.me/{phone}?text={quote(msg)}" if phone else f"https://wa.me/?text={quote(msg)}"
+        QDesktopServices.openUrl(QUrl(base_url))
 
     def load_from_quotation(self, q_data):
         """Pre-fill Sales Invoice from a Quotation / Proforma / Delivery Challan dict."""

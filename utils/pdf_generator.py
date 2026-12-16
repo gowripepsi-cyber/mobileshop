@@ -14,6 +14,11 @@ from reportlab.pdfbase.pdfmetrics import registerFontFamily
 FONT_REGULAR = "Helvetica"
 FONT_BOLD = "Helvetica-Bold"
 
+def _esc(val) -> str:
+    """Escape dynamic text for ReportLab Paragraph XML markup."""
+    return xml_escape(str(val if val is not None else ""))
+
+
 def _init_pdf_fonts():
     global FONT_REGULAR, FONT_BOLD
     font_candidates = [
@@ -43,6 +48,11 @@ def _init_pdf_fonts():
                 print(f"Font registration notice ({reg_name}): {e}")
 
 _init_pdf_fonts()
+
+
+def _esc(val) -> str:
+    """Escape dynamic text for ReportLab Paragraph XML markup."""
+    return xml_escape(str(val if val is not None else ""))
 
 
 def _esc(val):
@@ -895,10 +905,10 @@ def generate_service_pdf(service_data, file_path):
 
     # 1. Header Grid (Shop Details Left, Invoice Title & Info Right)
     left_info = [
-        Paragraph(service_data['shop_name'], style_shop_name),
-        Paragraph(service_data['shop_address'], style_sub),
-        Paragraph(f"Contact: {service_data['shop_contact']}", style_sub),
-        Paragraph(f"GSTIN: {service_data['shop_gst']}", style_sub)
+        Paragraph(_esc(service_data['shop_name']), style_shop_name),
+        Paragraph(_esc(service_data['shop_address']), style_sub),
+        Paragraph(f"Contact: {_esc(service_data['shop_contact'])}", style_sub),
+        Paragraph(f"GSTIN: {_esc(service_data['shop_gst'])}", style_sub)
     ]
     
     is_onsite = (service_data.get('job_type') == 'Onsite Installation / Service')
@@ -936,11 +946,11 @@ def generate_service_pdf(service_data, file_path):
     # 2. Customer details (top-left, no device details in top-right)
     details_data = [
         [Paragraph("<b>CUSTOMER DETAILS:</b>", style_bold)],
-        [Paragraph(f"Name: {service_data['customer_name']}", style_sub)],
-        [Paragraph(f"Mobile: {service_data['customer_mobile']}", style_sub)]
+        [Paragraph(f"Name: {_esc(service_data['customer_name'])}", style_sub)],
+        [Paragraph(f"Mobile: {_esc(service_data['customer_mobile'])}", style_sub)]
     ]
     if service_data.get('customer_address'):
-        details_data.append([Paragraph(f"Installation / Site Address: {service_data['customer_address']}", style_sub)])
+        details_data.append([Paragraph(f"Installation / Site Address: {_esc(service_data['customer_address'])}", style_sub)])
     details_table = Table(details_data, colWidths=[540])
     details_table.setStyle(TableStyle([
         ('VALIGN', (0,0), (-1,-1), 'TOP'),
@@ -980,7 +990,7 @@ def generate_service_pdf(service_data, file_path):
     # Add spare parts
     for item in service_data['parts']:
         table_data.append([
-            Paragraph(item['name'], style_sub),
+            Paragraph(_esc(item['name']), style_sub),
             Paragraph(str(item['qty']), style_sub),
             Paragraph(f"{format_inr(item['cost'])}", style_sub),
             Paragraph(f"{format_inr(item['total'])}", style_bold)
@@ -1029,11 +1039,11 @@ def generate_service_pdf(service_data, file_path):
         textColor=colors.HexColor('#334155')
     )
 
-    dev_model_str = service_data.get('device_model') or '-'
-    dev_id_str = service_data.get('imei') or '-'
-    tech_str = service_data.get('technician') or '-'
-    complaint_str = service_data.get('complaint') or '-'
-    status_str = service_data.get('status') or '-'
+    dev_model_str = _esc(service_data.get('device_model') or '-')
+    dev_id_str = _esc(service_data.get('imei') or '-')
+    tech_str = _esc(service_data.get('technician') or '-')
+    complaint_str = _esc(service_data.get('complaint') or '-')
+    status_str = _esc(service_data.get('status') or '-')
 
     banner_title = "<b>MACHINE & INSTALLATION SPECIFICATIONS</b>" if is_onsite else "<b>DEVICE & REPAIR SPECIFICATIONS</b>"
     left_subhead = "<b>MACHINE / ON-SITE DETAILS</b>" if is_onsite else "<b>DEVICE DETAILS</b>"
@@ -1105,6 +1115,21 @@ def generate_service_pdf(service_data, file_path):
             Paragraph("Estimate Amount:", style_bold),
             Paragraph(f"Rs. {format_inr(est_amt)}", style_bold)
         ])
+    if service_data.get('gst_enabled'):
+        taxable_val = float(service_data.get('taxable_amount', 0.0) or 0.0)
+        gst_amt = float(service_data.get('total_gst', 0.0) or 0.0)
+        gst_pct = float(service_data.get('gst_rate', 0.0) or 0.0)
+        sac_txt = f" (SAC: {_esc(service_data.get('sac_code'))})" if service_data.get('sac_code') else ""
+        summary_data.append([
+            Paragraph("", style_sub),
+            Paragraph(f"Taxable Value{sac_txt}:", style_sub),
+            Paragraph(f"Rs. {format_inr(taxable_val)}", style_sub),
+        ])
+        summary_data.append([
+            Paragraph("", style_sub),
+            Paragraph(f"GST ({gst_pct:g}%):", style_sub),
+            Paragraph(f"Rs. {format_inr(gst_amt)}", style_sub),
+        ])
     summary_data.append([
         Paragraph("", style_sub),
         Paragraph("Grand Total:", style_bold),
@@ -1135,21 +1160,6 @@ def generate_service_pdf(service_data, file_path):
             Paragraph(f"Rs. {format_inr(total_paid)}", style_bold)
         ])
 
-    if service_data.get('gst_enabled'):
-        taxable_val = float(service_data.get('taxable_amount', 0.0) or 0.0)
-        gst_amt = float(service_data.get('total_gst', 0.0) or 0.0)
-        gst_pct = float(service_data.get('gst_rate', 0.0) or 0.0)
-        sac_txt = f" (SAC: {service_data.get('sac_code')})" if service_data.get('sac_code') else ""
-        summary_data.append([
-            Paragraph("", style_sub),
-            Paragraph(f"Taxable Value{sac_txt}:", style_sub),
-            Paragraph(f"Rs. {format_inr(taxable_val)}", style_sub),
-        ])
-        summary_data.append([
-            Paragraph("", style_sub),
-            Paragraph(f"GST ({gst_pct:g}%):", style_sub),
-            Paragraph(f"Rs. {format_inr(gst_amt)}", style_sub),
-        ])
     summary_data.append([
         Paragraph("", style_sub),
         Paragraph("Balance Due:", style_bold),
@@ -2048,21 +2058,21 @@ def generate_sales_return_pdf(return_data, file_path):
 
     # 1. Header Grid (Shop Details Left, Title & Info Right)
     left_info = [
-        Paragraph(return_data['shop_name'], style_shop_name),
-        Paragraph(return_data['shop_address'], style_sub),
-        Paragraph(f"Contact: {return_data['shop_contact']}", style_sub),
-        Paragraph(f"GSTIN: {return_data['shop_gst']}", style_sub)
+        Paragraph(_esc(return_data['shop_name']), style_shop_name),
+        Paragraph(_esc(return_data['shop_address']), style_sub),
+        Paragraph(f"Contact: {_esc(return_data['shop_contact'])}", style_sub),
+        Paragraph(f"GSTIN: {_esc(return_data['shop_gst'])}", style_sub)
     ]
     
     ref_invoice = return_data.get('invoice_number')
-    ref_invoice_str = f"Ref Invoice: {ref_invoice}" if ref_invoice else ""
+    ref_invoice_str = f"Ref Invoice: {_esc(ref_invoice)}" if ref_invoice else ""
     
     right_info = [
         Paragraph("CREDIT NOTE", style_title),
         Paragraph("(SALES RETURN)", ParagraphStyle('SRSubTitle', parent=style_bold, alignment=2, textColor=colors.HexColor('#64748b'))),
         Spacer(1, 5),
-        Paragraph(f"Return No: <b>{return_data['return_number']}</b>", style_bold),
-        Paragraph(f"Date: {return_data['date']}", style_sub),
+        Paragraph(f"Return No: <b>{_esc(return_data['return_number'])}</b>", style_bold),
+        Paragraph(f"Date: {_esc(return_data['date'])}", style_sub),
         Paragraph(ref_invoice_str, style_sub)
     ]
     
@@ -2087,11 +2097,11 @@ def generate_sales_return_pdf(return_data, file_path):
             Paragraph("", style_sub)
         ],
         [
-            Paragraph(return_data['customer_name'], style_bold),
-            Paragraph(f"Mobile: {return_data['customer_mobile']}", style_sub)
+            Paragraph(_esc(return_data['customer_name']), style_bold),
+            Paragraph(f"Mobile: {_esc(return_data['customer_mobile'])}", style_sub)
         ],
         [
-            Paragraph(return_data['customer_address'] or "N/A", style_sub),
+            Paragraph(_esc(return_data['customer_address'] or "N/A"), style_sub),
             Paragraph("", style_sub)
         ]
     ]
@@ -2125,8 +2135,8 @@ def generate_sales_return_pdf(return_data, file_path):
 
     for item in return_data['items']:
         table_data.append([
-            Paragraph(item['name'], style_sub),
-            Paragraph(str(item['qty']), style_sub),
+            Paragraph(_esc(item['name']), style_sub),
+            Paragraph(_esc(item['qty']), style_sub),
             Paragraph(f"{format_inr(item['rate'])}", style_sub),
             Paragraph(f"{format_inr(item['total'])}", style_bold)
         ])
@@ -2155,10 +2165,10 @@ def generate_sales_return_pdf(return_data, file_path):
         ]]
         for p in return_data['payments']:
             pay_table_data.append([
-                Paragraph(p['date'], style_sub),
-                Paragraph(p['mode'], style_sub),
+                Paragraph(_esc(p['date']), style_sub),
+                Paragraph(_esc(p['mode']), style_sub),
                 Paragraph(f"{format_inr(p['amount'])}", style_bold),
-                Paragraph(p['remarks'], style_sub)
+                Paragraph(_esc(p['remarks']), style_sub)
             ])
         p_table = Table(pay_table_data, colWidths=[100, 100, 100, 240])
         p_table.setStyle(TableStyle([
@@ -2258,21 +2268,21 @@ def generate_purchase_return_pdf(return_data, file_path):
 
     # 1. Header Grid (Shop Details Left, Title & Info Right)
     left_info = [
-        Paragraph(return_data['shop_name'], style_shop_name),
-        Paragraph(return_data['shop_address'], style_sub),
-        Paragraph(f"Contact: {return_data['shop_contact']}", style_sub),
-        Paragraph(f"GSTIN: {return_data['shop_gst']}", style_sub)
+        Paragraph(_esc(return_data['shop_name']), style_shop_name),
+        Paragraph(_esc(return_data['shop_address']), style_sub),
+        Paragraph(f"Contact: {_esc(return_data['shop_contact'])}", style_sub),
+        Paragraph(f"GSTIN: {_esc(return_data['shop_gst'])}", style_sub)
     ]
     
     ref_invoice = return_data.get('invoice_number')
-    ref_invoice_str = f"Ref Invoice: {ref_invoice}" if ref_invoice else ""
+    ref_invoice_str = f"Ref Invoice: {_esc(ref_invoice)}" if ref_invoice else ""
     
     right_info = [
         Paragraph("DEBIT NOTE", style_title),
         Paragraph("(PURCHASE RETURN)", ParagraphStyle('PRSubTitle', parent=style_bold, alignment=2, textColor=colors.HexColor('#64748b'))),
         Spacer(1, 5),
-        Paragraph(f"Return No: <b>{return_data['return_number']}</b>", style_bold),
-        Paragraph(f"Date: {return_data['date']}", style_sub),
+        Paragraph(f"Return No: <b>{_esc(return_data['return_number'])}</b>", style_bold),
+        Paragraph(f"Date: {_esc(return_data['date'])}", style_sub),
         Paragraph(ref_invoice_str, style_sub)
     ]
     
@@ -2297,11 +2307,11 @@ def generate_purchase_return_pdf(return_data, file_path):
             Paragraph("", style_sub)
         ],
         [
-            Paragraph(return_data['supplier_name'], style_bold),
-            Paragraph(f"Mobile: {return_data['supplier_mobile']}", style_sub)
+            Paragraph(_esc(return_data['supplier_name']), style_bold),
+            Paragraph(f"Mobile: {_esc(return_data['supplier_mobile'])}", style_sub)
         ],
         [
-            Paragraph(return_data['supplier_address'] or "N/A", style_sub),
+            Paragraph(_esc(return_data['supplier_address'] or "N/A"), style_sub),
             Paragraph("", style_sub)
         ]
     ]
@@ -2335,8 +2345,8 @@ def generate_purchase_return_pdf(return_data, file_path):
 
     for item in return_data['items']:
         table_data.append([
-            Paragraph(item['name'], style_sub),
-            Paragraph(str(item['qty']), style_sub),
+            Paragraph(_esc(item['name']), style_sub),
+            Paragraph(_esc(item['qty']), style_sub),
             Paragraph(f"{format_inr(item['rate'])}", style_sub),
             Paragraph(f"{format_inr(item['total'])}", style_bold)
         ])
@@ -2365,10 +2375,10 @@ def generate_purchase_return_pdf(return_data, file_path):
         ]]
         for p in return_data['payments']:
             pay_table_data.append([
-                Paragraph(p['date'], style_sub),
-                Paragraph(p['mode'], style_sub),
+                Paragraph(_esc(p['date']), style_sub),
+                Paragraph(_esc(p['mode']), style_sub),
                 Paragraph(f"{format_inr(p['amount'])}", style_bold),
-                Paragraph(p['remarks'], style_sub)
+                Paragraph(_esc(p['remarks']), style_sub)
             ])
         p_table = Table(pay_table_data, colWidths=[100, 100, 100, 240])
         p_table.setStyle(TableStyle([
@@ -2933,24 +2943,24 @@ def generate_thermal_sales_pdf(invoice_data, items_data, shop_info, output_path)
 
     story = []
     shop_name = (shop_info or {}).get("shop_name", "Shop")
-    story.append(Paragraph(shop_name, s_title))
+    story.append(Paragraph(_esc(shop_name), s_title))
     if (shop_info or {}).get("address"):
-        story.append(Paragraph(str(shop_info["address"]), s_center))
+        story.append(Paragraph(_esc(shop_info["address"]), s_center))
     if (shop_info or {}).get("phone"):
-        story.append(Paragraph(f"Ph: {shop_info['phone']}", s_center))
+        story.append(Paragraph(f"Ph: {_esc(shop_info['phone'])}", s_center))
     if (shop_info or {}).get("gstin"):
-        story.append(Paragraph(f"GSTIN: {shop_info['gstin']}", s_center))
+        story.append(Paragraph(f"GSTIN: {_esc(shop_info['gstin'])}", s_center))
 
     story.append(Spacer(1, 2 * mm))
     title_lbl = "TAX INVOICE (POS)" if invoice_data.get("gst_enabled") else "RETAIL RECEIPT"
     story.append(Paragraph(title_lbl, s_title))
     story.append(HRFlowable(width="100%", thickness=0.6, color=colors.black, spaceBefore=2, spaceAfter=2))
 
-    story.append(Paragraph(f"Bill No: <b>{invoice_data.get('invoice_no', '')}</b>", s_reg))
-    story.append(Paragraph(f"Date: {invoice_data.get('date', '')}", s_reg))
-    story.append(Paragraph(f"Customer: {invoice_data.get('customer_name', 'Walk-in Cash')}", s_reg))
+    story.append(Paragraph(f"Bill No: <b>{_esc(invoice_data.get('invoice_no', ''))}</b>", s_reg))
+    story.append(Paragraph(f"Date: {_esc(invoice_data.get('date', ''))}", s_reg))
+    story.append(Paragraph(f"Customer: {_esc(invoice_data.get('customer_name', 'Walk-in Cash'))}", s_reg))
     if invoice_data.get("customer_phone"):
-        story.append(Paragraph(f"Mobile: {invoice_data['customer_phone']}", s_reg))
+        story.append(Paragraph(f"Mobile: {_esc(invoice_data['customer_phone'])}", s_reg))
     story.append(HRFlowable(width="100%", thickness=0.6, color=colors.black, spaceBefore=2, spaceAfter=2))
 
     col_w = [34 * mm, 9 * mm, 13 * mm, 16 * mm]
@@ -2961,8 +2971,8 @@ def generate_thermal_sales_pdf(invoice_data, items_data, shop_info, output_path)
         Paragraph("<b>Amt</b>", s_right),
     ]]
     for it in items_data:
-        name = str(it.get("product_name", ""))
-        sn = it.get("serial_no") or ""
+        name = _esc(it.get("product_name", ""))
+        sn = _esc(it.get("serial_no") or "")
         if sn:
             name = f"{name}<br/><font size='6.5'>SN: {sn}</font>"
         qty = float(it.get("quantity", 0) or 0)
@@ -3047,26 +3057,26 @@ def generate_quotation_pdf(doc_data, items_data, shop_info, output_path):
     doc_type = (doc_data.get("doc_type") or "QUOTATION").upper()
     story = []
 
-    shop_lines = f"<b>{(shop_info or {}).get('shop_name', 'Shop')}</b><br/>{(shop_info or {}).get('address', '')}"
+    shop_lines = f"<b>{_esc((shop_info or {}).get('shop_name', 'Shop'))}</b><br/>{_esc((shop_info or {}).get('address', ''))}"
     if (shop_info or {}).get("phone"):
-        shop_lines += f"<br/>Phone: {shop_info['phone']}"
+        shop_lines += f"<br/>Phone: {_esc(shop_info['phone'])}"
     if (shop_info or {}).get("gstin"):
-        shop_lines += f"<br/>GSTIN: {shop_info['gstin']}"
+        shop_lines += f"<br/>GSTIN: {_esc(shop_info['gstin'])}"
 
     meta_lines = (
-        f"<b>No:</b> {doc_data.get('quotation_no', '')}<br/>"
-        f"<b>Date:</b> {doc_data.get('date', '')}<br/>"
-        f"<b>Valid Until:</b> {doc_data.get('valid_until', '-')}<br/>"
-        f"<b>Status:</b> {doc_data.get('status', 'Open')}"
+        f"<b>No:</b> {_esc(doc_data.get('quotation_no', ''))}<br/>"
+        f"<b>Date:</b> {_esc(doc_data.get('date', ''))}<br/>"
+        f"<b>Valid Until:</b> {_esc(doc_data.get('valid_until', '-'))}<br/>"
+        f"<b>Status:</b> {_esc(doc_data.get('status', 'Open'))}"
     )
 
-    hdr = Table([[Paragraph(shop_lines, s_txt), Paragraph(f"<b>{doc_type}</b><br/>{meta_lines}", s_h2)]], colWidths=[105 * mm, 77 * mm])
+    hdr = Table([[Paragraph(shop_lines, s_txt), Paragraph(f"<b>{_esc(doc_type)}</b><br/>{meta_lines}", s_h2)]], colWidths=[105 * mm, 77 * mm])
     hdr.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
     story.append(hdr)
 
     cust_box = Table([[
-        Paragraph(f"<b>To / Party:</b><br/>{doc_data.get('customer_name', '')}<br/>Ph: {doc_data.get('customer_phone', '-')}", s_txt),
-        Paragraph(f"<b>Notes / Terms:</b><br/>{doc_data.get('notes', '') or 'Standard terms & conditions apply.'}", s_txt),
+        Paragraph(f"<b>To / Party:</b><br/>{_esc(doc_data.get('customer_name', ''))}<br/>Ph: {_esc(doc_data.get('customer_phone', '-'))}", s_txt),
+        Paragraph(f"<b>Notes / Terms:</b><br/>{_esc(doc_data.get('notes', '') or 'Standard terms & conditions apply.')}", s_txt),
     ]], colWidths=[91 * mm, 91 * mm])
     cust_box.setStyle(TableStyle([
         ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#cbd5e1")),
@@ -3089,8 +3099,8 @@ def generate_quotation_pdf(doc_data, items_data, shop_info, output_path):
     for idx, it in enumerate(items_data, 1):
         tbl_data.append([
             Paragraph(str(idx), s_txt),
-            Paragraph(str(it.get("product_name", "")), s_txt),
-            Paragraph(str(it.get("hsn_code", "") or "-"), s_txt),
+            Paragraph(_esc(it.get("product_name", "")), s_txt),
+            Paragraph(_esc(it.get("hsn_code", "") or "-"), s_txt),
             Paragraph(f"{float(it.get('quantity', 0) or 0):g} {it.get('unit', '')}".strip(), s_r),
             Paragraph(format_inr(it.get("unit_price", 0)), s_r),
             Paragraph(f"{float(it.get('gst_rate', 0) or 0):g}%", s_r),
@@ -3116,7 +3126,7 @@ def generate_quotation_pdf(doc_data, items_data, shop_info, output_path):
     sum_tbl.setStyle(TableStyle([("PADDING", (0, 0), (-1, -1), 3), ("LINEABOVE", (1, 3), (2, 3), 0.8, colors.HexColor("#0f172a"))]))
     story.append(sum_tbl)
     story.append(Spacer(1, 14 * mm))
-    story.append(Paragraph(f"For {(shop_info or {}).get('shop_name', 'Authorized Signatory')}", ParagraphStyle("qsig", fontName=FONT_BOLD, fontSize=9, alignment=TA_RIGHT)))
+    story.append(Paragraph(f"For {_esc((shop_info or {}).get('shop_name', 'Authorized Signatory'))}", ParagraphStyle("qsig", fontName=FONT_BOLD, fontSize=9, alignment=TA_RIGHT)))
 
     doc.build(story)
 
@@ -3151,10 +3161,10 @@ def generate_barcode_labels_pdf(items_data, shop_info, output_path):
         for _ in range(qty):
             bc = code128.Code128(code_val, barHeight=9 * mm, barWidth=0.75)
             cell_tbl = Table([
-                [Paragraph(shop_name[:28], s_shop)],
-                [Paragraph(pname, s_name)],
+                [Paragraph(_esc(shop_name[:28]), s_shop)],
+                [Paragraph(_esc(pname), s_name)],
                 [bc],
-                [Paragraph(f"{code_val}  |  MRP: Rs. {format_inr(price)}", s_price)],
+                [Paragraph(f"{_esc(code_val)}  |  MRP: Rs. {format_inr(price)}", s_price)],
             ], colWidths=[60 * mm])
             cell_tbl.setStyle(TableStyle([
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
@@ -3207,14 +3217,14 @@ def generate_financial_statement_pdf(title, subtitle, headers, rows, shop_info, 
     s_cell = ParagraphStyle("fs_c", fontName=FONT_REGULAR, fontSize=8, leading=10, textColor=colors.HexColor("#0f172a"))
 
     story = [
-        Paragraph(f"{(shop_info or {}).get('shop_name', 'Shop')} — {title}", s_title),
-        Paragraph(subtitle or "", s_sub),
+        Paragraph(f"{_esc((shop_info or {}).get('shop_name', 'Shop'))} — {_esc(title)}", s_title),
+        Paragraph(_esc(subtitle or ""), s_sub),
         Spacer(1, 4 * mm),
     ]
 
-    tbl_data = [[Paragraph(str(h), s_hdr) for h in headers]]
+    tbl_data = [[Paragraph(_esc(h), s_hdr) for h in headers]]
     for r in rows:
-        tbl_data.append([Paragraph(str(c if c is not None else ""), s_cell) for c in r])
+        tbl_data.append([Paragraph(_esc(c if c is not None else ""), s_cell) for c in r])
 
     avail_w = page_sz[0] - 24 * mm
     col_w = [avail_w / max(1, len(headers))] * max(1, len(headers))
@@ -3231,6 +3241,6 @@ def generate_financial_statement_pdf(title, subtitle, headers, rows, shop_info, 
     if summary_lines:
         story.append(Spacer(1, 4 * mm))
         for line in summary_lines:
-            story.append(Paragraph(f"<b>{line}</b>", s_cell))
+            story.append(Paragraph(f"<b>{_esc(line)}</b>", s_cell))
 
     doc.build(story)

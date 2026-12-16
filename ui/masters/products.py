@@ -277,13 +277,13 @@ class ItemAttributesManagerDialog(QDialog):
                 confirm = QMessageBox.question(
                     self, "Confirm Delete",
                     f"Category '{cat_name}' is currently used by {prod_count} products.\n"
-                    "If you delete this category, these products will be reset to 'Phones'.\n"
+                    "If you delete this category, these products will be reassigned to 'General'.\n"
                     "Do you want to proceed?",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No
                 )
                 if confirm != QMessageBox.Yes:
                     return
-                session.query(Product).filter_by(category=cat_name).update({Product.category: 'Phones'})
+                session.query(Product).filter_by(category=cat_name).update({Product.category: 'General'})
             else:
                 confirm = QMessageBox.question(
                     self, "Confirm Delete",
@@ -950,11 +950,32 @@ class ProductDialog(QDialog):
         self.hsn_input = QLineEdit()
         self.hsn_input.setPlaceholderText("e.g. 85044090 (optional)")
 
+        self.gst_rate_combo = QComboBox()
+        self.gst_rate_combo.addItems(["0%", "5%", "12%", "18%", "28%"])
+        self.gst_rate_combo.setCurrentText("18%")
+        self.gst_rate_combo.setFixedHeight(36)
+
+        self.barcode_input = QLineEdit()
+        self.barcode_input.setPlaceholderText("EAN / UPC / Shop Barcode (optional)")
+
+        self.is_service_check = QCheckBox("This is a Non-Stock Service Item (SAC)")
+        self.is_service_check.setChecked(False)
+
         self.low_limit_spin = QSpinBox()
         self.low_limit_spin.setRange(0, 99999)
         self.low_limit_spin.setFixedHeight(36)
         self.low_limit_spin.setSuffix(" items")
         self.low_limit_spin.setToolTip("Minimum stock threshold before triggering low stock alerts")
+
+        self.max_limit_spin = QSpinBox()
+        self.max_limit_spin.setRange(0, 999999)
+        self.max_limit_spin.setFixedHeight(36)
+        self.max_limit_spin.setSuffix(" max")
+
+        self.reorder_qty_spin = QSpinBox()
+        self.reorder_qty_spin.setRange(0, 99999)
+        self.reorder_qty_spin.setFixedHeight(36)
+        self.reorder_qty_spin.setSuffix(" qty")
 
         # Sub-unit conversion group
         self.sub_unit_group = QGroupBox("Unit Conversion & Packaging (Sub-Unit)")
@@ -1023,7 +1044,17 @@ class ProductDialog(QDialog):
         form_layout.addRow("Brand / Model *:", brand_layout)
         form_layout.addRow("Unit *:", unit_layout)
         form_layout.addRow("HSN / SAC Code:", self.hsn_input)
+        form_layout.addRow("Default GST %:", self.gst_rate_combo)
+        form_layout.addRow("Barcode:", self.barcode_input)
         form_layout.addRow("Low Stock Alert Limit *:", self.low_limit_spin)
+        max_reord_w = QWidget()
+        max_reord_l = QHBoxLayout(max_reord_w)
+        max_reord_l.setContentsMargins(0, 0, 0, 0)
+        max_reord_l.setSpacing(8)
+        max_reord_l.addWidget(self.max_limit_spin, 1)
+        max_reord_l.addWidget(self.reorder_qty_spin, 1)
+        form_layout.addRow("Max Limit / Reorder Qty:", max_reord_w)
+        form_layout.addRow("", self.is_service_check)
 
         layout.addLayout(form_layout)
         layout.addWidget(self.sub_unit_group)
@@ -1060,8 +1091,16 @@ class ProductDialog(QDialog):
                 self.unit_combo.setCurrentIndex(u_idx)
             else:
                 self.unit_combo.setEditText(unit_val)
-            self.hsn_input.setText(getattr(self.product, 'hsn_code', '') or "")
+            self.hsn_input.setText(getattr(self.product, 'hsn_code', '') or getattr(self.product, 'sac_code', '') or "")
+            g_val = float(getattr(self.product, 'gst_rate', 18.0) or 18.0)
+            g_idx = self.gst_rate_combo.findText(f"{int(g_val)}%")
+            if g_idx >= 0:
+                self.gst_rate_combo.setCurrentIndex(g_idx)
+            self.barcode_input.setText(getattr(self.product, 'barcode', '') or "")
+            self.is_service_check.setChecked(bool(getattr(self.product, 'is_service', False)))
             self.low_limit_spin.setValue(self.product.low_stock_limit if self.product.low_stock_limit is not None else 5)
+            self.max_limit_spin.setValue(int(getattr(self.product, 'max_stock_limit', 0) or 0))
+            self.reorder_qty_spin.setValue(int(getattr(self.product, 'reorder_qty', 0) or 0))
             if self.product.unit_conversion_qty and self.product.unit_conversion_qty > 0:
                 self.conversion_rate_spin.setValue(float(self.product.unit_conversion_qty))
 
@@ -1124,7 +1163,19 @@ class ProductDialog(QDialog):
 
         session = Session()
         try:
-            from database import generate_next_product_code
+            from database import generate_next_product_code, record_audit_log
+            dup_q = session.query(Product).filter(Product.name.ilike(name))
+            if self.product:
+                dup_q = dup_q.filter(Product.id != self.product.id)
+            if dup_q.first():
+                QMessageBox.warning(self, "Duplicate Product", f"A product named '{name}' already exists.")
+                return
+
+            gst_val = float(self.gst_rate_combo.currentText().replace("%", "") or 18.0) if hasattr(self, 'gst_rate_combo') else 18.0
+            barcode_val = self.barcode_input.text().strip() or None if hasattr(self, 'barcode_input') else None
+            is_srv = bool(self.is_service_check.isChecked()) if hasattr(self, 'is_service_check') else False
+            max_lim = self.max_limit_spin.value() if hasattr(self, 'max_limit_spin') else 0
+            reord_q = self.reorder_qty_spin.value() if hasattr(self, 'reorder_qty_spin') else 0
 
             # Determine sub-unit and conversion qty
             sub_unit = None
@@ -1145,11 +1196,18 @@ class ProductDialog(QDialog):
                 prod.model = brand_model
                 prod.unit = unit
                 prod.hsn_code = hsn_code
+                prod.sac_code = hsn_code if is_srv else None
+                prod.gst_rate = gst_val
+                prod.barcode = barcode_val
+                prod.is_service = is_srv
+                prod.max_stock_limit = max_lim
+                prod.reorder_qty = reord_q
                 prod.sub_unit = sub_unit
                 prod.unit_conversion_qty = conversion_qty
                 prod.low_stock_limit = low_limit
                 self.saved_product_id = prod.id
                 self.saved_product_name = prod.name
+                record_audit_log(session, "UPDATE_PRODUCT", "Product", entity_id=prod.id, summary=f"Updated Product {name} ({category})")
             else:
                 # Add
                 new_prod = Product(
@@ -1159,6 +1217,12 @@ class ProductDialog(QDialog):
                     model=brand_model,
                     unit=unit,
                     hsn_code=hsn_code,
+                    sac_code=hsn_code if is_srv else None,
+                    gst_rate=gst_val,
+                    barcode=barcode_val,
+                    is_service=is_srv,
+                    max_stock_limit=max_lim,
+                    reorder_qty=reord_q,
                     sub_unit=sub_unit,
                     unit_conversion_qty=conversion_qty,
                     purchase_price=0.0,
@@ -1171,6 +1235,7 @@ class ProductDialog(QDialog):
                 new_prod.product_code = generate_next_product_code(session, category)
                 self.saved_product_id = new_prod.id
                 self.saved_product_name = new_prod.name
+                record_audit_log(session, "CREATE_PRODUCT", "Product", entity_id=new_prod.id, summary=f"Created Product {name} ({category})")
 
             # Auto-save category into Category table if new
             if category:
@@ -1455,9 +1520,27 @@ class ProductsView(QWidget):
         if confirm == QMessageBox.Yes:
             session = Session()
             try:
+                from models import SalesItem, PurchaseItem, ServicePart, ExistingStockItem, QuotationItem, SalesOrderItem
+                from database import record_audit_log
                 prod = session.query(Product).get(prod_id)
                 if prod:
+                    used_cnt = (
+                        session.query(SalesItem).filter_by(product_id=prod.id).count()
+                        + session.query(PurchaseItem).filter_by(product_id=prod.id).count()
+                        + session.query(ServicePart).filter_by(product_id=prod.id).count()
+                        + session.query(ExistingStockItem).filter_by(product_id=prod.id).count()
+                        + session.query(QuotationItem).filter_by(product_id=prod.id).count()
+                        + session.query(SalesOrderItem).filter_by(product_id=prod.id).count()
+                    )
+                    if used_cnt > 0 or float(prod.stock_qty or 0.0) > 0:
+                        QMessageBox.warning(
+                            self, "Cannot Delete Product",
+                            f"Product '{prod.name}' has {used_cnt} linked transaction row(s) or active stock ({prod.stock_qty:g}). Cannot delete."
+                        )
+                        return
+                    p_name = prod.name
                     session.delete(prod)
+                    record_audit_log(session, "DELETE_PRODUCT", "Product", entity_id=prod_id, summary=f"Deleted Product {p_name}")
                     session.commit()
                     self.refresh_data()
             except Exception as e:

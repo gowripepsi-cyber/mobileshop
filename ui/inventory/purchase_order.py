@@ -545,7 +545,7 @@ class PurchaseOrderDialog(QDialog):
 
             self.table_title.setText(f"Purchase Order Items ({len(low_stock_prods)} Low Stock Items Preloaded)")
             for p in low_stock_prods:
-                def_qty = max(1, p.low_stock_limit - p.stock_qty)
+                def_qty = max(1, int(round(float(p.low_stock_limit or 0) - float(p.stock_qty or 0))))
                 def_rate = float(p.purchase_price or 0.0)
                 unit_val = p.unit or 'Pcs'
                 bm_val = p.brand_model or p.brand or "-"
@@ -612,7 +612,7 @@ class PurchaseOrderDialog(QDialog):
         stock_item = QTableWidgetItem(str(stock))
         stock_item.setTextAlignment(Qt.AlignCenter)
         try:
-            if int(stock) <= 0:
+            if float(stock) <= 0:
                 stock_item.setForeground(Qt.red)
         except (ValueError, TypeError):
             pass
@@ -632,7 +632,7 @@ class PurchaseOrderDialog(QDialog):
         qty_layout.setAlignment(Qt.AlignCenter)
         qty_spin = QSpinBox()
         qty_spin.setRange(1, 99999)
-        qty_spin.setValue(qty)
+        qty_spin.setValue(max(1, int(round(float(qty or 1)))))
         qty_spin.setFixedSize(90, 28)
         qty_spin.setAlignment(Qt.AlignCenter)
         qty_spin.setStyleSheet(
@@ -782,11 +782,13 @@ class PurchaseOrderDialog(QDialog):
     # -------------------------------------------------------------------------
     def filter_products_by_category(self):
         cat_id = self.add_cat_combo.currentData()
+        cat_name = self.add_cat_combo.currentText().strip()
         session = Session()
         try:
             query = session.query(Product)
             if cat_id:
-                query = query.filter_by(category_id=cat_id)
+                from sqlalchemy import or_
+                query = query.filter(or_(Product.category_id == cat_id, Product.category == cat_name))
             prods = query.order_by(Product.name).all()
             self.add_prod_combo.set_products(prods)
         finally:
@@ -1024,8 +1026,8 @@ class PurchaseOrderDialog(QDialog):
             self.notes_edit.setText("Urgent order for replenishment of low stock.")
 
             # 3. Reset additional item inputs
-            if hasattr(self, 'add_code_input'):
-                self.add_code_input.clear()
+            if hasattr(self, 'add_code_edit'):
+                self.add_code_edit.clear()
             if hasattr(self, 'add_cat_combo'):
                 self.add_cat_combo.setCurrentIndex(0)
             if hasattr(self, 'add_prod_combo'):
@@ -1034,8 +1036,8 @@ class PurchaseOrderDialog(QDialog):
                 self.add_qty_spin.setValue(1)
             if hasattr(self, 'add_rate_spin'):
                 self.add_rate_spin.setValue(0.0)
-            if hasattr(self, 'stock_status_lbl'):
-                self.stock_status_lbl.setText("Available: -")
+            if hasattr(self, 'add_stock_badge'):
+                self.add_stock_badge.setText("Available: -")
 
             # 4. Reload low stock items fresh and recalculate totals
             self.load_low_stock_items()
@@ -1092,9 +1094,11 @@ class PurchaseOrderDialog(QDialog):
                 "total_amount": payload['total_amount']
             }
 
-            os.makedirs("statements", exist_ok=True)
+            from database import get_company_statements_dir
+            stmt_dir = get_company_statements_dir()
+            os.makedirs(stmt_dir, exist_ok=True)
             safe_po = payload['po_number'].replace("/", "_").replace("\\", "_")
-            pdf_path = os.path.abspath(f"statements/purchase_order_{safe_po}.pdf")
+            pdf_path = os.path.abspath(os.path.join(stmt_dir, f"purchase_order_{safe_po}.pdf"))
 
             generate_purchase_order_pdf(po_pdf_data, pdf_path)
             self.save_purchase_order(show_msg=False)
@@ -1344,9 +1348,11 @@ class PurchaseOrderDialog(QDialog):
                 "total_amount": po.total_amount
             }
 
-            os.makedirs("statements", exist_ok=True)
+            from database import get_company_statements_dir
+            stmt_dir = get_company_statements_dir()
+            os.makedirs(stmt_dir, exist_ok=True)
             safe_po = po.po_number.replace("/", "_").replace("\\", "_")
-            pdf_path = os.path.abspath(f"statements/purchase_order_{safe_po}.pdf")
+            pdf_path = os.path.abspath(os.path.join(stmt_dir, f"purchase_order_{safe_po}.pdf"))
             generate_purchase_order_pdf(po_pdf_data, pdf_path)
 
             try:

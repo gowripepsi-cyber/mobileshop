@@ -191,11 +191,36 @@ INDIAN_STATE_CODES = {
     "19": "West Bengal", "20": "Jharkhand", "21": "Odisha",
     "22": "Chhattisgarh", "23": "Madhya Pradesh", "24": "Gujarat",
     "25": "Daman & Diu", "26": "Dadra & Nagar Haveli and Daman & Diu",
-    "27": "Maharashtra", "29": "Karnataka", "30": "Goa",
+    "27": "Maharashtra", "28": "Andhra Pradesh (Old)", "29": "Karnataka", "30": "Goa",
     "31": "Lakshadweep", "32": "Kerala", "33": "Tamil Nadu",
     "34": "Puducherry", "35": "Andaman & Nicobar Islands",
     "36": "Telangana", "37": "Andhra Pradesh", "38": "Ladakh",
+    "97": "Other Territory", "99": "Centre Jurisdiction",
 }
+
+
+def validate_gstin(gstin: str, allow_empty: bool = True):
+    """Validate 15-char Indian GSTIN regex and Mod-36 checksum. Returns (is_valid, error_msg)."""
+    import re
+    s = (gstin or "").strip().upper()
+    if not s:
+        return (True, "") if allow_empty else (False, "GSTIN is required.")
+    pattern = r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$"
+    if not re.match(pattern, s):
+        return False, "Invalid GSTIN format (expected 15-char format e.g. 33ABCDE1234F1Z5)."
+    if s[:2] not in INDIAN_STATE_CODES:
+        return False, f"Invalid GSTIN state code '{s[:2]}'."
+    charset = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    total = 0
+    for idx, ch in enumerate(s[:14]):
+        val = charset.index(ch)
+        factor = 2 if idx % 2 else 1
+        prod = val * factor
+        total += (prod // 36) + (prod % 36)
+    expected = charset[(36 - (total % 36)) % 36]
+    if s[14] != expected:
+        return False, f"Invalid GSTIN checksum character '{s[14]}' (expected '{expected}')."
+    return True, ""
 
 
 def get_state_from_gstin(gstin):

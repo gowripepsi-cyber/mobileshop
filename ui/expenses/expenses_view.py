@@ -15,6 +15,7 @@ from database import (
     Session, Setting, BankAccount, CashTransaction, BankTransaction,
     ExpenseCategory, Expense, generate_next_expense_voucher
 )
+from models import RecurringExpense
 from utils.translator import tr
 
 
@@ -256,6 +257,16 @@ class ExpenseDialog(QDialog):
                 # Record Cash / Bank Transaction
                 txn_desc = f"Expense [{cat_name}] {f'- {payee}' if payee else ''} (Voucher: {v_num})"
                 if is_bank:
+                    bank = session.query(BankAccount).get(bank_id)
+                    if not bank:
+                        QMessageBox.warning(self, "Error", "Selected bank account not found.")
+                        session.rollback()
+                        return
+                    if bank.balance < amount:
+                        QMessageBox.warning(self, "Insufficient Funds", f"Insufficient balance in '{bank.bank_name}'. Available: ₹{format_inr(bank.balance)}")
+                        session.rollback()
+                        return
+                    bank.balance -= amount
                     session.add(BankTransaction(
                         date=exp_date,
                         transaction_type='withdrawal',
@@ -288,12 +299,27 @@ class ExpenseDialog(QDialog):
                 exp.reference_no = ref_no
                 exp.description = desc
 
-                # Recreate transaction
+                # Reverse prior BankAccount deduction before recreating transaction
+                old_bts = session.query(BankTransaction).filter_by(source_type='expense', source_id=exp.id).all()
+                for obt in old_bts:
+                    ob = session.query(BankAccount).get(obt.account_id)
+                    if ob:
+                        ob.balance += obt.amount
+                    session.delete(obt)
                 session.query(CashTransaction).filter_by(source_type='expense', source_id=exp.id).delete()
-                session.query(BankTransaction).filter_by(source_type='expense', source_id=exp.id).delete()
 
                 txn_desc = f"Expense [{cat_name}] {f'- {payee}' if payee else ''} (Voucher: {exp.voucher_number})"
                 if is_bank:
+                    bank = session.query(BankAccount).get(bank_id)
+                    if not bank:
+                        QMessageBox.warning(self, "Error", "Selected bank account not found.")
+                        session.rollback()
+                        return
+                    if bank.balance < amount:
+                        QMessageBox.warning(self, "Insufficient Funds", f"Insufficient balance in '{bank.bank_name}'. Available: ₹{format_inr(bank.balance)}")
+                        session.rollback()
+                        return
+                    bank.balance -= amount
                     session.add(BankTransaction(
                         date=exp_date,
                         transaction_type='withdrawal',
@@ -363,6 +389,11 @@ class ExpensesView(QWidget):
         self.analytics_tab = QWidget()
         self.setup_analytics_tab()
         self.tabs.addTab(self.analytics_tab, f"📊 {tr('Expense Analytics')}")
+
+        # 4. Recurring Expenses Tab
+        self.recurring_tab = QWidget()
+        self.setup_recurring_tab()
+        self.tabs.addTab(self.recurring_tab, "🔁 Recurring Expenses")
 
         main_layout.addWidget(self.tabs)
 
@@ -559,9 +590,14 @@ class ExpensesView(QWidget):
                     if not ok_p:
                         QMessageBox.warning(self, "Period Locked", msg_p)
                         return
-                # Reverse Cash & Bank transactions
+                # Reverse Cash & Bank transactions + restore BankAccount balance
                 session.query(CashTransaction).filter_by(source_type='expense', source_id=expense_id).delete()
-                session.query(BankTransaction).filter_by(source_type='expense', source_id=expense_id).delete()
+                b_txs = session.query(BankTransaction).filter_by(source_type='expense', source_id=expense_id).all()
+                for b_tx in b_txs:
+                    bk = session.query(BankAccount).get(b_tx.account_id)
+                    if bk:
+                        bk.balance += b_tx.amount
+                    session.delete(b_tx)
                 delete_journal_voucher(session, "expense", expense_id)
                 # Delete Expense
                 session.query(Expense).filter_by(id=expense_id).delete()
@@ -1218,4 +1254,206 @@ class ExpensesView(QWidget):
                 pass
         except Exception as e:
             QMessageBox.critical(self, "Export Error", f"Failed to export to PDF: {e}")
+
+    # -------------------------------------------------------------
+    # TAB 4: RECURRING EXPENSES (RENT, SALARY, UTILITIES)
+    # -------------------------------------------------------------
+    def setup_recurring_tab(self):
+        layout = QVBoxLayout(self.recurring_tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        form_card = QFrame()
+        form_card.setProperty("class", "CardFrame")
+        fl = QHBoxLayout(form_card)
+        fl.setContentsMargins(12, 10, 12, 10)
+        fl.setSpacing(8)
+
+        self.rec_title_input = QLineEdit()
+        self.rec_title_input.setPlaceholderText("Title (e.g. Shop Rent)")
+        self.rec_cat_combo = QComboBox()
+        self.rec_freq_combo = QComboBox()
+        self.rec_freq_combo.addItems(["Monthly", "Weekly", "Yearly"])
+        self.rec_amt_input = QDoubleSpinBox()
+        self.rec_amt_input.setRange(0.01, 9999999.0)
+        self.rec_amt_input.setPrefix("₹ ")
+        self.rec_due_input = QDateEdit()
+        self.rec_due_input.setCalendarPopup(True)
+        self.rec_due_input.setDate(QDate.currentDate())
+        self.rec_mode_combo = QComboBox()
+        self.rec_mode_combo.addItems(["Cash", "Bank"])
+
+        btn_add_rec = QPushButton("➕ Add Schedule")
+        btn_add_rec.setProperty("class", "btn-primary")
+        btn_add_rec.clicked.connect(self.add_recurring_expense)
+
+        btn_run_due = QPushButton("⚡ Post Due Now")
+        btn_run_due.setProperty("class", "btn-success")
+        btn_run_due.clicked.connect(self.post_due_recurring_expenses)
+
+        fl.addWidget(self.rec_title_input, 2)
+        fl.addWidget(self.rec_cat_combo, 1)
+        fl.addWidget(self.rec_freq_combo)
+        fl.addWidget(self.rec_amt_input)
+        fl.addWidget(self.rec_due_input)
+        fl.addWidget(self.rec_mode_combo)
+        fl.addWidget(btn_add_rec)
+        fl.addWidget(btn_run_due)
+        layout.addWidget(form_card)
+
+        self.rec_table = QTableWidget()
+        self.rec_table.setColumnCount(7)
+        self.rec_table.setHorizontalHeaderLabels(["Title", "Category", "Frequency", "Amount (₹)", "Mode", "Next Due Date", "Action"])
+        self.rec_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.rec_table.verticalHeader().setVisible(False)
+        self.rec_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        layout.addWidget(self.rec_table, 1)
+        self.load_recurring_expenses()
+
+    def load_recurring_expenses(self):
+        if not hasattr(self, "rec_table"):
+            return
+        from sqlalchemy.orm import joinedload
+        session = Session()
+        try:
+            self.rec_cat_combo.clear()
+            for c in session.query(ExpenseCategory).order_by(ExpenseCategory.name).all():
+                self.rec_cat_combo.addItem(c.name, c.id)
+            rows = session.query(RecurringExpense).options(
+                joinedload(RecurringExpense.category)
+            ).order_by(RecurringExpense.next_due_date.asc()).all()
+            self.rec_table.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                self.rec_table.setItem(i, 0, QTableWidgetItem(r.name or ""))
+                cat_nm = r.category.name if r.category else "-"
+                self.rec_table.setItem(i, 1, QTableWidgetItem(cat_nm))
+                self.rec_table.setItem(i, 2, QTableWidgetItem(r.frequency or "Monthly"))
+                amt_it = QTableWidgetItem(f"₹{format_inr(r.amount)}")
+                amt_it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.rec_table.setItem(i, 3, amt_it)
+                self.rec_table.setItem(i, 4, QTableWidgetItem(r.payment_mode or "Cash"))
+                self.rec_table.setItem(i, 5, QTableWidgetItem(r.next_due_date.strftime("%Y-%m-%d") if r.next_due_date else "-"))
+                del_btn = QPushButton("Delete")
+                del_btn.setProperty("class", "btn-action-delete")
+                del_btn.clicked.connect(lambda checked=False, rid=r.id: self.delete_recurring_expense(rid))
+                self.rec_table.setCellWidget(i, 6, del_btn)
+        finally:
+            session.close()
+
+    def add_recurring_expense(self):
+        title = self.rec_title_input.text().strip()
+        if not title:
+            QMessageBox.warning(self, "Validation", "Please enter a recurring expense title.")
+            return
+        qd = self.rec_due_input.date()
+        due_dt = datetime.date(qd.year(), qd.month(), qd.day())
+        session = Session()
+        try:
+            cat_id = self.rec_cat_combo.currentData()
+            if not cat_id:
+                cat = session.query(ExpenseCategory).first()
+                if not cat:
+                    cat = ExpenseCategory(name="General Expenses")
+                    session.add(cat)
+                    session.flush()
+                cat_id = cat.id
+            bank_id = None
+            if self.rec_mode_combo.currentText() == "Bank":
+                bk = session.query(BankAccount).first()
+                bank_id = bk.id if bk else None
+            rec = RecurringExpense(
+                name=title,
+                category_id=cat_id,
+                amount=self.rec_amt_input.value(),
+                frequency=self.rec_freq_combo.currentText(),
+                next_due_date=due_dt,
+                payment_mode=self.rec_mode_combo.currentText(),
+                bank_id=bank_id,
+                is_active=True,
+            )
+            session.add(rec)
+            session.commit()
+            self.rec_title_input.clear()
+            self.load_recurring_expenses()
+        except Exception as e:
+            session.rollback()
+            QMessageBox.critical(self, "Error", f"Failed to add recurring expense: {e}")
+        finally:
+            session.close()
+
+    def delete_recurring_expense(self, rid):
+        session = Session()
+        try:
+            rec = session.query(RecurringExpense).get(rid)
+            if rec:
+                session.delete(rec)
+                session.commit()
+            self.load_recurring_expenses()
+        finally:
+            session.close()
+
+    def post_due_recurring_expenses(self):
+        from database import validate_period_open, record_audit_log
+        from utils.accounting import post_expense_voucher
+        today = datetime.date.today()
+        ok_p, msg_p = validate_period_open(today)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
+        session = Session()
+        posted = 0
+        try:
+            dues = session.query(RecurringExpense).filter(
+                RecurringExpense.is_active == True,
+                RecurringExpense.next_due_date <= today,
+            ).all()
+            for r in dues:
+                cat_id = r.category_id
+                if not cat_id:
+                    cat = session.query(ExpenseCategory).first()
+                    if not cat:
+                        cat = ExpenseCategory(name="General Expenses")
+                        session.add(cat)
+                        session.flush()
+                    cat_id = cat.id
+                v_num = generate_next_expense_voucher(session)
+                mode = r.payment_mode or "Cash"
+                bank = session.query(BankAccount).get(r.bank_id) if (mode == "Bank" and r.bank_id) else None
+                if mode == "Bank" and (not bank or bank.balance < r.amount):
+                    continue
+                exp = Expense(
+                    voucher_number=v_num, date=today, category_id=cat_id,
+                    amount=r.amount, payment_mode=mode, bank_id=bank.id if bank else None,
+                    payee=r.name, description=f"Recurring {r.frequency}: {r.name}"
+                )
+                session.add(exp)
+                session.flush()
+                if bank:
+                    bank.balance -= r.amount
+                    session.add(BankTransaction(date=today, transaction_type='withdrawal', account_id=bank.id, amount=r.amount, source_type='expense', source_id=exp.id, description=f"Recurring Expense {v_num}"))
+                else:
+                    session.add(CashTransaction(date=today, transaction_type='out', amount=r.amount, source_type='expense', source_id=exp.id, description=f"Recurring Expense {v_num}"))
+                post_expense_voucher(session, exp)
+                r.last_run_date = today
+                if r.frequency == "Weekly":
+                    r.next_due_date = r.next_due_date + datetime.timedelta(days=7)
+                elif r.frequency == "Yearly":
+                    r.next_due_date = r.next_due_date.replace(year=r.next_due_date.year + 1)
+                else:
+                    nm = r.next_due_date.month + 1
+                    ny = r.next_due_date.year + (1 if nm > 12 else 0)
+                    nm = 1 if nm > 12 else nm
+                    r.next_due_date = datetime.date(ny, nm, min(28, r.next_due_date.day))
+                posted += 1
+            if posted:
+                record_audit_log(session, "POST_RECURRING_EXPENSES", "RecurringExpense", summary=f"Posted {posted} recurring expenses")
+            session.commit()
+            self.load_data()
+            self.load_recurring_expenses()
+            QMessageBox.information(self, "Recurring Expenses", f"Posted {posted} due recurring expense voucher(s).")
+        except Exception as e:
+            session.rollback()
+            QMessageBox.critical(self, "Error", f"Failed to post recurring expenses: {e}")
+        finally:
+            session.close()
 

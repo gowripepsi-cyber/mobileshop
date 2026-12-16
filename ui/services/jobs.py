@@ -581,15 +581,16 @@ class JobCardDialog(QDialog):
             # 1. Handle Customer Account Creation / Association
             cust = session.query(Customer).filter_by(mobile=mobile).first()
             if not cust:
-                new_cust = Customer(name=name, mobile=mobile, address=cust_address or "Logged via Service Center")
-                session.add(new_cust)
+                cust = Customer(name=name, mobile=mobile, address=cust_address or "Logged via Service Center")
+                session.add(cust)
                 session.flush()
             elif cust_address and (not cust.address or cust.address == "Logged via Service Center"):
                 cust.address = cust_address
 
-            # 2. Handle Immediate Contractor Payout Expense if requested
+            # 2. Handle Immediate Contractor Payout Expense if requested (never duplicate on edit)
             immediate_expense_id = None
-            if contractor_paid and contractor_cost > 0:
+            already_paid_contractor = bool(self.job and getattr(self.job, 'contractor_paid', False))
+            if contractor_paid and contractor_cost > 0 and not already_paid_contractor:
                 cat = session.query(ExpenseCategory).filter(ExpenseCategory.name.ilike('%Contract Labour%')).first()
                 if not cat:
                     cat = ExpenseCategory(
@@ -691,8 +692,15 @@ class JobCardDialog(QDialog):
 
                     # Recompute total paid and balance
                     all_payments = session.query(func.sum(Payment.amount)).filter_by(job_id=db_job.id).scalar() or 0.0
+                    old_j_bal = float(db_job.balance or 0.0)
                     db_job.paid_amount = all_payments
                     db_job.balance = max(0.0, float(db_job.total_amount or 0.0) - all_payments)
+                    if cust and float(db_job.total_amount or 0.0) > 0:
+                        cust.outstanding_balance = max(0.0, float(cust.outstanding_balance or 0.0) + (db_job.balance - old_j_bal))
+                    session.flush()
+                    if adv_p and float(adv_p.amount or 0.0) > 0:
+                        from utils.accounting import post_payment_voucher
+                        post_payment_voucher(session, adv_p)
             else:
                 # Add
                 # Check uniqueness
@@ -743,6 +751,13 @@ class JobCardDialog(QDialog):
                         description=f"Advance payment for service job card {new_job.job_number}"
                     )
                     session.add(cash_tx)
+                    from utils.accounting import post_payment_voucher
+                    post_payment_voucher(session, adv_payment)
+                if immediate_expense_id:
+                    from utils.accounting import post_expense_voucher
+                    c_exp = session.query(Expense).get(immediate_expense_id)
+                    if c_exp:
+                        post_expense_voucher(session, c_exp)
 
             session.commit()
             self.accept()
@@ -1632,9 +1647,9 @@ class BillingDialog(QDialog):
     def fill_full_balance(self):
         parts_total = sum(p["cost"] * p["qty"] for p in self.parts_list)
         service_charge = self.service_charge_input.value()
-        net_total = parts_total + service_charge
+        _, _, _, _, _, net_total = self._current_gst_totals(parts_total, service_charge)
         already_paid = getattr(self, 'total_paid_so_far', 0.0)
-        rem = max(0.0, net_total - already_paid)
+        rem = max(0.0, round(net_total - already_paid, 2))
         self.paying_now_input.setValue(rem)
 
     def _current_gst_totals(self, parts_total, service_charge):
@@ -1705,14 +1720,17 @@ class BillingDialog(QDialog):
 
         parts_total = sum(p["cost"] * p["qty"] for p in self.parts_list)
         service_charge = self.service_charge_input.value()
-        net_total = parts_total + service_charge
-        current_rem = max(0.0, net_total - self.total_paid_so_far)
+        gst_on, g_rate, sac_code, taxable_amt, total_gst, net_total = self._current_gst_totals(parts_total, service_charge)
+        current_rem = max(0.0, round(net_total - self.total_paid_so_far, 2))
         if paying_now > current_rem + 0.01:
             QMessageBox.warning(self, "Validation Error", f"Payment amount (₹{format_inr(paying_now)}) cannot exceed pending balance (₹{format_inr(current_rem)}).")
             return
 
         pay_mode = self.pay_mode_combo.currentText()
         bank_id = self.bank_combo.currentData() if pay_mode == "Bank" else None
+        if pay_mode == "Bank" and not bank_id:
+            QMessageBox.warning(self, "Bank Required", "Please select a Bank Account.")
+            return
         remarks = self.pay_remarks_input.text().strip() or None
 
         session = Session()
@@ -1721,6 +1739,7 @@ class BillingDialog(QDialog):
             job = session.query(ServiceJob).get(self.job.id)
             cust = session.query(Customer).filter_by(mobile=job.mobile).first()
             cust_id = cust.id if cust else 1
+            old_job_bal = float(job.balance or 0.0)
 
             p = Payment(
                 date=datetime.date.today(),
@@ -1761,12 +1780,20 @@ class BillingDialog(QDialog):
             # Recompute total paid and balance
             all_payments = session.query(func.sum(Payment.amount)).filter_by(job_id=job.id).scalar() or 0.0
             job.paid_amount = all_payments
+            job.gst_enabled = gst_on
+            job.gst_rate = g_rate
+            job.sac_code = sac_code
+            job.taxable_amount = taxable_amt
+            job.total_gst = total_gst
             job.total_amount = net_total
-            new_balance = max(0.0, net_total - all_payments)
+            new_balance = max(0.0, round(net_total - all_payments, 2))
             job.balance = new_balance
 
-            if cust and cust.outstanding_balance >= paying_now:
-                cust.outstanding_balance -= paying_now
+            if cust:
+                cust.outstanding_balance = round(float(cust.outstanding_balance or 0.0) + (new_balance - old_job_bal), 2)
+            from utils.accounting import post_service_voucher, post_payment_voucher
+            post_service_voucher(session, job)
+            post_payment_voucher(session, p)
 
             session.commit()
             session.close()
@@ -1813,6 +1840,7 @@ class BillingDialog(QDialog):
             job = session.query(ServiceJob).get(self.job.id)
             cust = session.query(Customer).filter_by(mobile=job.mobile).first()
             cust_id = cust.id if cust else 1
+            old_job_bal = float(job.balance or 0.0)
 
             # Update job technician type
             job.technician_type = self.technician_type
@@ -1926,9 +1954,6 @@ class BillingDialog(QDialog):
                     if bank:
                         bank.balance += paying_now
 
-                if cust and cust.outstanding_balance >= paying_now:
-                    cust.outstanding_balance -= paying_now
-
             # 3. Restore stock for original parts and rewrite parts
             original_parts = session.query(ServicePart).filter_by(job_id=job.id).all()
             for op in original_parts:
@@ -1989,14 +2014,18 @@ class BillingDialog(QDialog):
             job.total_amount = net_total
             all_payments_sum = session.query(func.sum(Payment.amount)).filter_by(job_id=job.id).scalar() or 0.0
             job.paid_amount = all_payments_sum
-            final_bal = max(0.0, net_total - all_payments_sum)
+            final_bal = max(0.0, round(net_total - all_payments_sum, 2))
             job.balance = final_bal
+
+            if cust:
+                cust.outstanding_balance = round(float(cust.outstanding_balance or 0.0) + (final_bal - old_job_bal), 2)
 
             final_total = float(net_total)
             final_paid = float(all_payments_sum)
 
             from database import record_audit_log
-            from utils.accounting import post_payment_voucher, post_expense_voucher
+            from utils.accounting import post_payment_voucher, post_expense_voucher, post_service_voucher
+            post_service_voucher(session, job)
             if getattr(job, 'contractor_expense_id', None) and job.contractor_paid:
                 c_exp = session.query(Expense).get(job.contractor_expense_id)
                 if c_exp:
@@ -2266,6 +2295,7 @@ class ServicesView(QWidget):
                 is_onsite = (j.job_type == 'Onsite Installation / Service')
                 job_display = f"🏠 {j.job_number}" if is_onsite else j.job_number
                 job_item = QTableWidgetItem(job_display)
+                job_item.setData(Qt.UserRole, j.job_number)
                 job_item.setTextAlignment(Qt.AlignCenter)
                 if is_onsite:
                     job_item.setToolTip("🏠 Onsite Installation / Service at Customer Place")
@@ -2411,7 +2441,10 @@ class ServicesView(QWidget):
         selected = self.table.selectedItems()
         if not selected:
             return None
-        return self.table.item(selected[0].row(), 0).text()
+        cell = self.table.item(selected[0].row(), 0)
+        if not cell:
+            return None
+        return cell.data(Qt.UserRole) or cell.text().replace("🏠", "").replace("🛠️", "").strip()
 
     def add_job(self):
         dlg = JobCardDialog(parent=self)
@@ -2782,6 +2815,25 @@ class ServicesView(QWidget):
                 totals_box.addWidget(tot_val_est, row_idx, 1)
                 row_idx += 1
 
+            if getattr(job, 'gst_enabled', False) and float(getattr(job, 'total_gst', 0.0) or 0.0) > 0:
+                t_lbl = QLabel("Taxable Value:")
+                t_lbl.setStyleSheet("font-size: 11.5px; color: #475569;")
+                t_val = QLabel(f"₹{format_inr(getattr(job, 'taxable_amount', 0.0) or 0.0)}")
+                t_val.setStyleSheet("font-size: 11.5px; color: #475569;")
+                t_val.setAlignment(Qt.AlignRight)
+                totals_box.addWidget(t_lbl, row_idx, 0)
+                totals_box.addWidget(t_val, row_idx, 1)
+                row_idx += 1
+
+                g_lbl = QLabel(f"Service GST ({float(getattr(job, 'gst_rate', 0.0) or 0.0):g}%):")
+                g_lbl.setStyleSheet("font-size: 11.5px; color: #475569;")
+                g_val = QLabel(f"₹{format_inr(getattr(job, 'total_gst', 0.0) or 0.0)}")
+                g_val.setStyleSheet("font-size: 11.5px; color: #475569;")
+                g_val.setAlignment(Qt.AlignRight)
+                totals_box.addWidget(g_lbl, row_idx, 0)
+                totals_box.addWidget(g_val, row_idx, 1)
+                row_idx += 1
+
             tot_lbl1 = QLabel("Grand Total:")
             tot_lbl1.setStyleSheet("font-size: 12px; font-weight: bold; color: #1e1b4b;")
             tot_val1 = QLabel(f"₹{format_inr(job.total_amount)}")
@@ -3098,9 +3150,15 @@ class ServicesView(QWidget):
                     delete_journal_voucher(session, "expense", exp.id)
                     session.delete(exp)
                 
+            # Revert linked Payment records & journal vouchers
+            for p_rec in session.query(Payment).filter_by(job_id=job.id).all():
+                delete_journal_voucher(session, "payment", p_rec.id)
+                session.delete(p_rec)
+
             # Delete Job Card (cascading deletes parts)
             j_id = job.id
             j_no = job.job_number
+            delete_journal_voucher(session, "service", j_id)
             session.delete(job)
             record_audit_log(session, "DELETE_SERVICE", "ServiceJob", entity_id=j_id, summary=f"Deleted Job #{j_no}")
             

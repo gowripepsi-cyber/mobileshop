@@ -413,8 +413,21 @@ class PurchaseReturnEntryWidget(QWidget):
             if not purchase:
                 return
 
+            prior_ret_qty = {}
+            for pr in session.query(PurchaseReturnMaster).filter_by(purchase_id=inv_id).all():
+                for pi in pr.items:
+                    prior_ret_qty[pi.product_id] = prior_ret_qty.get(pi.product_id, 0.0) + float(pi.qty or 0.0)
+
             self.return_items.clear()
+            p_gst_active = bool(getattr(purchase, 'gst_enabled', False))
+            p_gst_type = getattr(purchase, 'gst_type', 'CGST+SGST') or 'CGST+SGST'
             for item in purchase.items:
+                already_ret = prior_ret_qty.get(item.product_id, 0.0)
+                rem_qty = round(float(item.qty or 0.0) - already_ret, 4)
+                if rem_qty <= 0:
+                    continue
+                prior_ret_qty[item.product_id] = max(0.0, already_ret - float(item.qty or 0.0))
+
                 if item.product:
                     p_id = item.product.id
                     p_code = item.product.product_code or "-"
@@ -425,19 +438,26 @@ class PurchaseReturnEntryWidget(QWidget):
                     p_code = "-"
                     p_name = f"Product #{item.product_id}"
 
-                # Calculate effective charged rate per item (accounting for taxes)
-                item_tax = getattr(item, 'tax_amount', 0.0) or 0.0
-                charged_subtotal = (item.qty * item.rate) + item_tax
+                # Calculate effective GST-inclusive rate per item (no double counting inclusive tax!)
+                item_tax = float(getattr(item, 'tax_amount', 0.0) or 0.0)
+                item_taxable = float(getattr(item, 'taxable_value', 0.0) or 0.0)
+                if item_taxable > 0 or item_tax > 0:
+                    charged_subtotal = item_taxable + item_tax
+                else:
+                    charged_subtotal = float(item.qty or 0.0) * float(item.rate or 0.0)
                 effective_rate = round(charged_subtotal / item.qty, 2) if item.qty > 0 else item.rate
 
                 self.return_items.append({
                     "product_id": p_id,
                     "product_code": p_code,
+                    "hsn_code": (item.product.hsn_code if item.product else '') or "",
                     "name": p_name,
-                    "qty": item.qty,
-                    "max_qty": item.qty,
+                    "qty": rem_qty,
+                    "max_qty": rem_qty,
                     "rate": effective_rate,
                     "unit": getattr(item, 'unit', 'Pcs') or 'Pcs',
+                    "gst_rate": float(getattr(item, 'gst_rate', 0.0) or 0.0) if p_gst_active else 0.0,
+                    "gst_type": p_gst_type,
                     "from_invoice": True
                 })
 
@@ -851,10 +871,27 @@ class PurchaseReturnEntryWidget(QWidget):
             session.flush()
 
             # Save Items, update stock
+            from utils.formatters import calculate_gst_inclusive_line
             pdf_items = []
+            pr_taxable_sum = 0.0
+            pr_cgst_sum = 0.0
+            pr_sgst_sum = 0.0
+            pr_igst_sum = 0.0
+            pr_gst_sum = 0.0
+            pr_gst_type = "CGST+SGST"
             for item in self.return_items:
                 prod = session.query(Product).get(item["product_id"])
                 item_base_qty = calculate_base_qty(prod, item["qty"], item.get("unit"), session)
+                g_rate = float(item.get("gst_rate", 0.0) or 0.0)
+                g_type = item.get("gst_type", "CGST+SGST") or "CGST+SGST"
+                if g_type == "IGST":
+                    pr_gst_type = "IGST"
+                calc = calculate_gst_inclusive_line(item["rate"], item["qty"], g_rate, g_type, gst_enabled=(g_rate > 0))
+                pr_taxable_sum += calc["taxable_value"]
+                pr_cgst_sum += calc["cgst_amount"]
+                pr_sgst_sum += calc["sgst_amount"]
+                pr_igst_sum += calc["igst_amount"]
+                pr_gst_sum += calc["tax_amount"]
 
                 ret_item = PurchaseReturnItem(
                     purchase_return_id=purchase_return.id,
@@ -862,7 +899,14 @@ class PurchaseReturnEntryWidget(QWidget):
                     qty=item["qty"],
                     base_qty=item_base_qty,
                     rate=item["rate"],
-                    unit=item.get("unit", "Pcs")
+                    unit=item.get("unit", "Pcs"),
+                    hsn_code=item.get("hsn_code") or (prod.hsn_code if prod else None),
+                    gst_rate=g_rate,
+                    cgst_amount=calc["cgst_amount"],
+                    sgst_amount=calc["sgst_amount"],
+                    igst_amount=calc["igst_amount"],
+                    tax_amount=calc["tax_amount"],
+                    taxable_value=calc["taxable_value"],
                 )
                 session.add(ret_item)
 
@@ -882,9 +926,13 @@ class PurchaseReturnEntryWidget(QWidget):
                     "total": item["qty"] * item["rate"]
                 })
 
-            # Update supplier balance (reduces payable balance)
+            # Update supplier balance & linked PurchaseMaster balance_payable
             supplier = session.query(Supplier).get(supp_id)
-            supplier.outstanding_balance -= adj
+            if supplier:
+                supplier.outstanding_balance -= adj
+            orig_pm = session.query(PurchaseMaster).get(purchase_master_id) if purchase_master_id else None
+            if orig_pm and adj > 0:
+                orig_pm.balance_payable = max(0.0, round(float(orig_pm.balance_payable or 0.0) - adj, 2))
 
             # Record ledger details if refund received
             if refund > 0:
@@ -910,12 +958,22 @@ class PurchaseReturnEntryWidget(QWidget):
                         description=desc
                     )
                     session.add(tx_bank)
-                    
                     bank = session.query(BankAccount).get(bank_id)
+                    if not bank:
+                        QMessageBox.warning(self, "Bank Required", "Please select a valid Bank Account.")
+                        session.rollback()
+                        return
                     bank.balance += refund
 
-            orig_pm = session.query(PurchaseMaster).get(purchase_master_id) if purchase_master_id else None
-            if orig_pm and getattr(orig_pm, "gst_enabled", False) and orig_pm.total_amount and orig_pm.total_amount > 0:
+            if pr_gst_sum > 0:
+                purchase_return.gst_enabled = True
+                purchase_return.gst_type = pr_gst_type
+                purchase_return.taxable_amount = round(pr_taxable_sum, 2)
+                purchase_return.total_cgst = round(pr_cgst_sum, 2)
+                purchase_return.total_sgst = round(pr_sgst_sum, 2)
+                purchase_return.total_igst = round(pr_igst_sum, 2)
+                purchase_return.total_gst = round(pr_gst_sum, 2)
+            elif orig_pm and getattr(orig_pm, "gst_enabled", False) and orig_pm.total_amount and orig_pm.total_amount > 0:
                 ratio = min(1.0, total / orig_pm.total_amount)
                 purchase_return.gst_enabled = True
                 purchase_return.gst_type = orig_pm.gst_type or "CGST+SGST"
@@ -939,10 +997,13 @@ class PurchaseReturnEntryWidget(QWidget):
             session.commit()
 
             # Generate PDF Debit Note
-            s_name = session.query(Setting).filter_by(key='shop_name').first().value
-            s_contact = session.query(Setting).filter_by(key='shop_contact').first().value
-            s_address = session.query(Setting).filter_by(key='shop_address').first().value
-            s_gst = session.query(Setting).filter_by(key='shop_gst').first().value
+            def _sget_pr(k, d="N/A"):
+                r = session.query(Setting).filter_by(key=k).first()
+                return r.value if r and r.value is not None else d
+            s_name = _sget_pr('shop_name', 'Shop')
+            s_contact = _sget_pr('shop_contact')
+            s_address = _sget_pr('shop_address')
+            s_gst = _sget_pr('shop_gst')
 
             ref_invoice_num = None
             if purchase_master_id:
@@ -958,9 +1019,9 @@ class PurchaseReturnEntryWidget(QWidget):
                 "return_number": return_no,
                 "date": ret_date.strftime("%Y-%m-%d"),
                 "invoice_number": ref_invoice_num,
-                "supplier_name": supplier.name,
-                "supplier_mobile": supplier.mobile,
-                "supplier_address": supplier.address,
+                "supplier_name": supplier.name if supplier else "Supplier",
+                "supplier_mobile": supplier.mobile if supplier else "N/A",
+                "supplier_address": supplier.address if supplier else "N/A",
                 "items": pdf_items,
                 "total_amount": total,
                 "refund_received": refund,
@@ -1184,9 +1245,11 @@ class PurchaseReturnHistoryWidget(QWidget):
             items_table.setRowCount(len(items))
             for i, item in enumerate(items):
                 if item.product:
+                    p_code = item.product.product_code or "-"
                     bm = getattr(item.product, 'brand_model', None) or getattr(item.product, 'brand', '') or ''
                     disp_name = f"{item.product.name} ({bm})" if bm else item.product.name
                 else:
+                    p_code = "-"
                     disp_name = f"Product ID: {item.product_id}"
                 items_table.setItem(i, 0, QTableWidgetItem(p_code))
                 items_table.setItem(i, 1, QTableWidgetItem(disp_name))
@@ -1224,10 +1287,13 @@ class PurchaseReturnHistoryWidget(QWidget):
                 QMessageBox.warning(self, "Error", "Return record not found.")
                 return
 
-            s_name = session.query(Setting).filter_by(key='shop_name').first().value
-            s_contact = session.query(Setting).filter_by(key='shop_contact').first().value
-            s_address = session.query(Setting).filter_by(key='shop_address').first().value
-            s_gst = session.query(Setting).filter_by(key='shop_gst').first().value
+            def _sget_prp(k, d="N/A"):
+                r = session.query(Setting).filter_by(key=k).first()
+                return r.value if r and r.value is not None else d
+            s_name = _sget_prp('shop_name', 'Shop')
+            s_contact = _sget_prp('shop_contact')
+            s_address = _sget_prp('shop_address')
+            s_gst = _sget_prp('shop_gst')
 
             pdf_items = []
             for item in ret.items:
@@ -1309,10 +1375,14 @@ class PurchaseReturnHistoryWidget(QWidget):
                     if ret.godown_id:
                         adjust_godown_stock(session, ret.godown_id, item.product_id, +b_qty)
 
-            # Revert supplier outstanding balance deduction
+            # Revert supplier outstanding balance & linked PurchaseMaster balance_payable
             supplier = session.query(Supplier).get(ret.supplier_id)
             if supplier:
                 supplier.outstanding_balance += ret.balance_deducted
+            if ret.purchase_id and ret.balance_deducted:
+                orig_pm = session.query(PurchaseMaster).get(ret.purchase_id)
+                if orig_pm:
+                    orig_pm.balance_payable = round(float(orig_pm.balance_payable or 0.0) + float(ret.balance_deducted or 0.0), 2)
 
             # Delete refund received transactions
             cash_txs = session.query(CashTransaction).filter_by(source_type='purchase_return', source_id=ret.id).all()

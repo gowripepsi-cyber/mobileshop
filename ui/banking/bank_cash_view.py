@@ -3,7 +3,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit, QComboBox, 
     QDateEdit, QDoubleSpinBox, QPushButton, QTableWidget, QTableWidgetItem, 
     QHeaderView, QMessageBox, QFrame, QFormLayout, QTabWidget, QDialog, 
-    QDialogButtonBox, QSpacerItem, QSizePolicy, QScrollArea
+    QDialogButtonBox, QSpacerItem, QSizePolicy, QScrollArea, QFileDialog, QCheckBox, QInputDialog
 )
 from PySide6.QtCore import Qt, QDate, QTimer
 from PySide6.QtGui import QDoubleValidator
@@ -321,6 +321,8 @@ class EditFundTransferDialog(QDialog):
                 )
                 session.add(tx_in)
 
+            from utils.accounting import post_fund_transfer_voucher
+            post_fund_transfer_voucher(session, t)
             session.commit()
             QMessageBox.information(self, "Success", "Fund transfer updated successfully.")
             self.accept()
@@ -575,10 +577,15 @@ class BankCashView(QWidget):
         self.setup_direct_tab()
         self.tabs.addTab(self.direct_tab, f"📝 {tr('Daily Expenses & Direct Income')}")
 
-        # 6. Bank Accounts Master Tab (Tab 5 - Last place in row)
+        # 6. Bank Accounts Master Tab (Tab 5)
         self.bank_master_tab = QWidget()
         self.setup_bank_master_tab()
         self.tabs.addTab(self.bank_master_tab, f"🏦 {tr('Bank Accounts Master')}")
+
+        # 7. Bank Reconciliation (BRS) Tab (Tab 6)
+        self.brs_tab = QWidget()
+        self.setup_brs_tab()
+        self.tabs.addTab(self.brs_tab, "📑 Bank Reconciliation (BRS)")
 
         # Aliases for backward compatibility
         self.bank_tab = self.bank_master_tab
@@ -603,6 +610,8 @@ class BankCashView(QWidget):
             self.load_direct_history()
         elif index == 5:
             self.load_bank_accounts()
+        elif index == 6:
+            self.load_brs_data()
 
     def set_active_tab(self, index):
         if 0 <= index < self.tabs.count():
@@ -1530,17 +1539,17 @@ class BankCashView(QWidget):
         try:
             query = session.query(CashTransaction).order_by(CashTransaction.date.desc(), CashTransaction.id.desc())
 
-            period = self.cash_period_combo.currentText()
+            p_idx = self.cash_period_combo.currentIndex()
             today = datetime.date.today()
-            if period == "Today":
+            if p_idx == 1:
                 query = query.filter(CashTransaction.date == today)
-            elif period == "Yesterday":
+            elif p_idx == 2:
                 yesterday = today - datetime.timedelta(days=1)
                 query = query.filter(CashTransaction.date == yesterday)
-            elif period == "This Week":
+            elif p_idx == 3:
                 week_start = today - datetime.timedelta(days=today.weekday())
                 query = query.filter(CashTransaction.date >= week_start)
-            elif period == "This Month":
+            elif p_idx == 4:
                 month_start = today.replace(day=1)
                 query = query.filter(CashTransaction.date >= month_start)
 
@@ -1641,17 +1650,17 @@ class BankCashView(QWidget):
             if bank_id is not None and bank_id != -1:
                 query = query.filter(BankTransaction.account_id == bank_id)
 
-            period = self.pb_period_combo.currentText()
+            p_idx = self.pb_period_combo.currentIndex()
             today = datetime.date.today()
-            if period == "Today":
+            if p_idx == 1:
                 query = query.filter(BankTransaction.date == today)
-            elif period == "Yesterday":
+            elif p_idx == 2:
                 yesterday = today - datetime.timedelta(days=1)
                 query = query.filter(BankTransaction.date == yesterday)
-            elif period == "This Week":
+            elif p_idx == 3:
                 week_start = today - datetime.timedelta(days=today.weekday())
                 query = query.filter(BankTransaction.date >= week_start)
-            elif period == "This Month":
+            elif p_idx == 4:
                 month_start = today.replace(day=1)
                 query = query.filter(BankTransaction.date >= month_start)
 
@@ -1796,6 +1805,11 @@ class BankCashView(QWidget):
 
         tx_date = self.tr_date.date().toPython()
         remarks = self.tr_remarks.text().strip()
+        from database import validate_period_open, record_audit_log
+        ok_p, msg_p = validate_period_open(tx_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
 
         session = Session()
         try:
@@ -1864,6 +1878,10 @@ class BankCashView(QWidget):
                     source_type='transfer', source_id=transfer.id, description=desc_in
                 )
                 session.add(tx_in)
+
+            from utils.accounting import post_fund_transfer_voucher
+            post_fund_transfer_voucher(session, transfer)
+            record_audit_log(session, "FUND_TRANSFER", "FundTransfer", entity_id=transfer.id, summary=f"Transfer ₹{amount:.2f}: {from_name} -> {to_name}")
 
             session.commit()
             QMessageBox.information(self, "Success", f"Transfer of ₹{format_inr(amount)} completed successfully.")
@@ -1965,6 +1983,13 @@ class BankCashView(QWidget):
             if not t:
                 return
 
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(t.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                return
+
             # Check if destination has enough funds to rollback
             if t.to_type == 'bank':
                 to_bank = session.query(BankAccount).get(t.to_account_id)
@@ -1987,9 +2012,13 @@ class BankCashView(QWidget):
                     from_bank.balance += t.amount
 
             # Delete related logs
+            t_id = t.id
+            t_amt = t.amount
             session.query(BankTransaction).filter_by(source_type='transfer', source_id=t.id).delete()
             session.query(CashTransaction).filter_by(source_type='transfer', source_id=t.id).delete()
+            delete_journal_voucher(session, "fund_transfer", t_id)
             session.delete(t)
+            record_audit_log(session, "DELETE_FUND_TRANSFER", "FundTransfer", entity_id=t_id, summary=f"Reverted fund transfer ₹{t_amt:.2f}")
             session.commit()
 
             QMessageBox.information(self, "Success", "Transfer reverted successfully.")
@@ -2035,6 +2064,11 @@ class BankCashView(QWidget):
         desc = self.dir_desc.text().strip()
         full_desc = f"[{category}] {desc}".strip()
         tx_date = self.dir_date.date().toPython()
+        from database import validate_period_open, record_audit_log
+        ok_p, msg_p = validate_period_open(tx_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
 
         session = Session()
         try:
@@ -2093,6 +2127,10 @@ class BankCashView(QWidget):
                     description=f"Direct {tx_type.capitalize()}: {full_desc}"
                 )
                 session.add(tx)
+
+            from utils.accounting import post_direct_transaction_voucher
+            post_direct_transaction_voucher(session, dt)
+            record_audit_log(session, "DIRECT_TRANSACTION", "DirectTransaction", entity_id=dt.id, summary=f"Direct {tx_type}: ₹{amount:.2f} ({full_desc})")
 
             session.commit()
             QMessageBox.information(self, "Success", f"Direct entry of ₹{format_inr(amount)} recorded successfully.")
@@ -2187,6 +2225,13 @@ class BankCashView(QWidget):
             if not dt:
                 return
 
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(dt.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                return
+
             if dt.account_type == "bank":
                 bank = session.query(BankAccount).get(dt.bank_id)
                 if bank:
@@ -2207,7 +2252,11 @@ class BankCashView(QWidget):
                         return
                 session.query(CashTransaction).filter_by(source_type='direct', source_id=dt.id).delete()
 
+            dt_id = dt.id
+            dt_amt = dt.amount
+            delete_journal_voucher(session, "direct_tx", dt_id)
             session.delete(dt)
+            record_audit_log(session, "DELETE_DIRECT_TX", "DirectTransaction", entity_id=dt_id, summary=f"Deleted Direct Transaction ₹{dt_amt:.2f}")
             session.commit()
             QMessageBox.information(self, "Success", "Entry deleted and balance reverted successfully.")
             self.refresh_data()
@@ -2231,4 +2280,196 @@ class BankCashView(QWidget):
         self.dir_type.setCurrentIndex(0) # Withdrawal / Expense
         self.dir_acc_type.setCurrentIndex(0) # Cash Drawer
         self.dir_amount.setFocus()
+
+    # -------------------------------------------------------------------------
+    # TAB 6: BANK RECONCILIATION (BRS)
+    # -------------------------------------------------------------------------
+    def setup_brs_tab(self):
+        layout = QVBoxLayout(self.brs_tab)
+        layout.setContentsMargins(15, 15, 15, 15)
+        layout.setSpacing(12)
+
+        top_card = QFrame()
+        top_card.setProperty("class", "CardFrame")
+        tl = QHBoxLayout(top_card)
+        tl.setContentsMargins(12, 10, 12, 10)
+        tl.setSpacing(10)
+
+        self.brs_bank_combo = QComboBox()
+        self.brs_bank_combo.currentIndexChanged.connect(self.load_brs_data)
+        self.brs_status_combo = QComboBox()
+        self.brs_status_combo.addItems(["Unreconciled Only", "Reconciled Only", "All Transactions"])
+        self.brs_status_combo.currentIndexChanged.connect(self.load_brs_data)
+        self.brs_from_date = QDateEdit(QDate.currentDate().addMonths(-1))
+        self.brs_from_date.setCalendarPopup(True)
+        self.brs_to_date = QDateEdit(QDate.currentDate())
+        self.brs_to_date.setCalendarPopup(True)
+
+        btn_load = QPushButton("🔍 Filter")
+        btn_load.setProperty("class", "btn-secondary")
+        btn_load.clicked.connect(self.load_brs_data)
+
+        btn_import_csv = QPushButton("📥 Import Bank Statement (CSV)")
+        btn_import_csv.setProperty("class", "btn-primary")
+        btn_import_csv.clicked.connect(self.import_brs_csv)
+
+        tl.addWidget(QLabel("Bank A/c:"))
+        tl.addWidget(self.brs_bank_combo, 2)
+        tl.addWidget(QLabel("Status:"))
+        tl.addWidget(self.brs_status_combo, 1)
+        tl.addWidget(QLabel("From:"))
+        tl.addWidget(self.brs_from_date)
+        tl.addWidget(QLabel("To:"))
+        tl.addWidget(self.brs_to_date)
+        tl.addWidget(btn_load)
+        tl.addWidget(btn_import_csv)
+        layout.addWidget(top_card)
+
+        self.brs_summary_lbl = QLabel("Book Balance: ₹0.00 | Unreconciled Deposits: ₹0.00 | Unreconciled Withdrawals: ₹0.00 | Reconciled Bank Balance: ₹0.00")
+        self.brs_summary_lbl.setStyleSheet("font-size: 12.5px; font-weight: bold; color: #1e3a8a; background-color: #eff6ff; padding: 8px 12px; border-radius: 6px; border: 1px solid #bfdbfe;")
+        layout.addWidget(self.brs_summary_lbl)
+
+        self.brs_table = QTableWidget(0, 8)
+        self.brs_table.setHorizontalHeaderLabels([
+            "Book Date", "Bank Account", "Description", "Type", "Amount (₹)", "Cleared Date", "Bank Ref / UTR", "Action"
+        ])
+        self.brs_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.brs_table.verticalHeader().setVisible(False)
+        self.brs_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        layout.addWidget(self.brs_table, 1)
+
+    def load_brs_data(self):
+        if not hasattr(self, "brs_table"):
+            return
+        session = Session()
+        try:
+            cur_bid = self.brs_bank_combo.currentData()
+            self.brs_bank_combo.blockSignals(True)
+            self.brs_bank_combo.clear()
+            banks = session.query(BankAccount).all()
+            for b in banks:
+                self.brs_bank_combo.addItem(f"{b.bank_name} ({b.account_name})", b.id)
+            if cur_bid is not None:
+                idx = self.brs_bank_combo.findData(cur_bid)
+                if idx >= 0:
+                    self.brs_bank_combo.setCurrentIndex(idx)
+            self.brs_bank_combo.blockSignals(False)
+
+            bank_id = self.brs_bank_combo.currentData()
+            if not bank_id:
+                self.brs_table.setRowCount(0)
+                return
+
+            bank = session.query(BankAccount).get(bank_id)
+            book_bal = float(bank.balance or 0.0) if bank else 0.0
+
+            unrec_dep = sum(
+                float(tx.amount or 0.0)
+                for tx in session.query(BankTransaction).filter_by(account_id=bank_id, is_reconciled=False, transaction_type='deposit').all()
+            )
+            unrec_wd = sum(
+                float(tx.amount or 0.0)
+                for tx in session.query(BankTransaction).filter_by(account_id=bank_id, is_reconciled=False, transaction_type='withdrawal').all()
+            )
+            est_bank_stmt = round(book_bal - unrec_dep + unrec_wd, 2)
+            self.brs_summary_lbl.setText(
+                f"Book Balance: ₹{format_inr(book_bal)}  |  Less Unreconciled Deposits: ₹{format_inr(unrec_dep)}  "
+                f"|  Add Unreconciled Withdrawals: ₹{format_inr(unrec_wd)}  |  Bank Statement Balance: ₹{format_inr(est_bank_stmt)}"
+            )
+
+            f_dt = self.brs_from_date.date().toPython()
+            t_dt = self.brs_to_date.date().toPython()
+            q = session.query(BankTransaction).filter(
+                BankTransaction.account_id == bank_id,
+                BankTransaction.date >= f_dt,
+                BankTransaction.date <= t_dt,
+            )
+            st_idx = self.brs_status_combo.currentIndex()
+            if st_idx == 0:
+                q = q.filter(BankTransaction.is_reconciled == False)
+            elif st_idx == 1:
+                q = q.filter(BankTransaction.is_reconciled == True)
+
+            rows = q.order_by(BankTransaction.date.asc(), BankTransaction.id.asc()).all()
+            self.brs_table.setRowCount(len(rows))
+            for i, tx in enumerate(rows):
+                self.brs_table.setItem(i, 0, QTableWidgetItem(tx.date.strftime("%Y-%m-%d") if tx.date else "-"))
+                self.brs_table.setItem(i, 1, QTableWidgetItem(bank.bank_name if bank else "-"))
+                self.brs_table.setItem(i, 2, QTableWidgetItem(tx.description or "-"))
+                self.brs_table.setItem(i, 3, QTableWidgetItem((tx.transaction_type or "").capitalize()))
+                amt_it = QTableWidgetItem(f"₹{format_inr(tx.amount)}")
+                amt_it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.brs_table.setItem(i, 4, amt_it)
+                self.brs_table.setItem(i, 5, QTableWidgetItem(tx.cleared_date.strftime("%Y-%m-%d") if tx.cleared_date else "-"))
+                self.brs_table.setItem(i, 6, QTableWidgetItem(tx.bank_ref or "-"))
+
+                btn = QPushButton("✓ Reconcile" if not tx.is_reconciled else "↺ Unmark")
+                btn.setProperty("class", "btn-success" if not tx.is_reconciled else "btn-secondary")
+                btn.clicked.connect(lambda checked=False, tid=tx.id, mark=(not tx.is_reconciled): self.toggle_brs_reconcile(tid, mark))
+                self.brs_table.setCellWidget(i, 7, btn)
+        finally:
+            session.close()
+
+    def toggle_brs_reconcile(self, tx_id: int, mark: bool):
+        from database import record_audit_log
+        ref = ""
+        if mark:
+            ref_in, ok = QInputDialog.getText(self, "Bank Reconciliation", "Enter Bank Reference / Cheque / UTR No. (optional):")
+            if not ok:
+                return
+            ref = ref_in.strip()
+        session = Session()
+        try:
+            tx = session.query(BankTransaction).get(tx_id)
+            if not tx:
+                return
+            tx.is_reconciled = mark
+            tx.cleared_date = tx.date or datetime.date.today() if mark else None
+            tx.bank_ref = ref or tx.bank_ref if mark else None
+            record_audit_log(session, "BRS_RECONCILE", "BankTransaction", entity_id=tx.id, summary=f"BRS {'Reconciled' if mark else 'Unmarked'} ₹{tx.amount:.2f} (Ref: {ref or '-'})")
+            session.commit()
+            self.load_brs_data()
+        finally:
+            session.close()
+
+    def import_brs_csv(self):
+        import csv
+        bank_id = self.brs_bank_combo.currentData() if hasattr(self, "brs_bank_combo") else None
+        if not bank_id:
+            QMessageBox.warning(self, "Select Bank", "Please select a bank account first.")
+            return
+        file_path, _ = QFileDialog.getOpenFileName(self, "Import Bank Statement CSV", "", "CSV Files (*.csv)")
+        if not file_path:
+            return
+        session = Session()
+        matched = 0
+        try:
+            unrec = session.query(BankTransaction).filter_by(account_id=bank_id, is_reconciled=False).all()
+            with open(file_path, "r", encoding="utf-8-sig") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    raw_amt = (row.get("Amount") or row.get("amount") or row.get("Credit") or row.get("Debit") or "0").replace(",", "").strip()
+                    try:
+                        amt_val = abs(float(raw_amt))
+                    except ValueError:
+                        continue
+                    if amt_val <= 0:
+                        continue
+                    ref_val = (row.get("Ref") or row.get("UTR") or row.get("Reference") or row.get("Cheque") or "").strip()
+                    for tx in unrec:
+                        if not tx.is_reconciled and abs(float(tx.amount or 0.0) - amt_val) < 0.01:
+                            tx.is_reconciled = True
+                            tx.cleared_date = tx.date or datetime.date.today()
+                            if ref_val:
+                                tx.bank_ref = ref_val
+                            matched += 1
+                            break
+            session.commit()
+            self.load_brs_data()
+            QMessageBox.information(self, "BRS CSV Import", f"Auto-reconciled {matched} matching bank transaction(s).")
+        except Exception as e:
+            session.rollback()
+            QMessageBox.critical(self, "CSV Error", f"Failed to import bank statement: {e}")
+        finally:
+            session.close()
 

@@ -23,6 +23,8 @@ class SupplierDialog(QDialog):
         self.address_input = QLineEdit()
         self.gst_input = QLineEdit()
         self.gst_input.setPlaceholderText("e.g. 33AAAAA0000A1Z5")
+        self.pan_input = QLineEdit()
+        self.pan_input.setPlaceholderText("e.g. AAAAA0000A (optional)")
         
         self.bank_name_input = QLineEdit()
         self.account_number_input = QLineEdit()
@@ -32,6 +34,8 @@ class SupplierDialog(QDialog):
         self.outstanding_input = QLineEdit()
         self.outstanding_input.setProperty("is_amount", True)
         self.outstanding_input.setText("0.00")
+        self.credit_days_input = QLineEdit()
+        self.credit_days_input.setText("0")
 
         if not self.supplier and self.initial_name:
             self.name_input.setText(self.initial_name)
@@ -40,11 +44,13 @@ class SupplierDialog(QDialog):
         form_layout.addRow("Contact Number *:", self.mobile_input)
         form_layout.addRow("Address:", self.address_input)
         form_layout.addRow("GSTIN (Optional):", self.gst_input)
+        form_layout.addRow("PAN (Optional):", self.pan_input)
         form_layout.addRow("Bank Name:", self.bank_name_input)
         form_layout.addRow("Account Number:", self.account_number_input)
         form_layout.addRow("IFSC Code:", self.ifsc_code_input)
         form_layout.addRow("UPI ID:", self.upi_id_input)
         form_layout.addRow("Outstanding Balance (₹):", self.outstanding_input)
+        form_layout.addRow("Payment Terms (Days):", self.credit_days_input)
 
         layout.addLayout(form_layout)
 
@@ -66,17 +72,20 @@ class SupplierDialog(QDialog):
             self.mobile_input.setText(self.supplier.mobile)
             self.address_input.setText(self.supplier.address or "")
             self.gst_input.setText(self.supplier.gst or "")
+            self.pan_input.setText(getattr(self.supplier, "pan", "") or "")
             self.bank_name_input.setText(self.supplier.bank_name or "")
             self.account_number_input.setText(self.supplier.account_number or "")
             self.ifsc_code_input.setText(self.supplier.ifsc_code or "")
             self.upi_id_input.setText(self.supplier.upi_id or "")
             self.outstanding_input.setText(str(self.supplier.outstanding_balance))
+            self.credit_days_input.setText(str(int(getattr(self.supplier, "credit_days", 0) or 0)))
 
     def handle_save(self):
         name = self.name_input.text().strip()
         mobile = self.mobile_input.text().strip()
         address = self.address_input.text().strip() or None
         gst = self.gst_input.text().strip().upper() or None
+        pan = self.pan_input.text().strip().upper() or None
         bank_name = self.bank_name_input.text().strip() or None
         account_number = self.account_number_input.text().strip() or None
         ifsc_code = self.ifsc_code_input.text().strip() or None
@@ -86,38 +95,58 @@ class SupplierDialog(QDialog):
             QMessageBox.warning(self, "Validation Error", "Please fill in Name and Contact Number.")
             return
 
+        if gst:
+            from utils.formatters import validate_gstin
+            ok_g, msg_g = validate_gstin(gst, allow_empty=True)
+            if not ok_g:
+                QMessageBox.warning(self, "Invalid GSTIN", msg_g)
+                return
+
         try:
             outstanding = float(self.outstanding_input.text())
+            credit_days = max(0, int(float(self.credit_days_input.text() or 0)))
         except ValueError:
-            QMessageBox.warning(self, "Validation Error", "Outstanding balance must be a number.")
+            QMessageBox.warning(self, "Validation Error", "Outstanding balance and Payment Terms must be numeric.")
             return
 
         session = Session()
         try:
+            dup_q = session.query(Supplier).filter(Supplier.mobile == mobile)
+            if self.supplier:
+                dup_q = dup_q.filter(Supplier.id != self.supplier.id)
+            if dup_q.first():
+                QMessageBox.warning(self, "Duplicate Supplier", f"Another supplier with contact number '{mobile}' already exists.")
+                return
+
+            from database import record_audit_log
             if self.supplier:
                 supp = session.query(Supplier).get(self.supplier.id)
                 supp.name = name
                 supp.mobile = mobile
                 supp.address = address
                 supp.gst = gst
+                supp.pan = pan
                 supp.bank_name = bank_name
                 supp.account_number = account_number
                 supp.ifsc_code = ifsc_code
                 supp.upi_id = upi_id
                 supp.outstanding_balance = outstanding
+                supp.credit_days = credit_days
                 self.saved_supplier_id = supp.id
                 self.saved_supplier_name = supp.name
+                record_audit_log(session, "UPDATE_SUPPLIER", "Supplier", entity_id=supp.id, summary=f"Updated Supplier {name} ({mobile})")
             else:
                 new_supp = Supplier(
-                    name=name, mobile=mobile, address=address, gst=gst,
+                    name=name, mobile=mobile, address=address, gst=gst, pan=pan,
                     bank_name=bank_name, account_number=account_number,
                     ifsc_code=ifsc_code, upi_id=upi_id,
-                    outstanding_balance=outstanding
+                    outstanding_balance=outstanding, credit_days=credit_days
                 )
                 session.add(new_supp)
                 session.flush()
                 self.saved_supplier_id = new_supp.id
                 self.saved_supplier_name = new_supp.name
+                record_audit_log(session, "CREATE_SUPPLIER", "Supplier", entity_id=new_supp.id, summary=f"Created Supplier {name} ({mobile})")
 
             session.commit()
             self.accept()
@@ -262,15 +291,29 @@ class SuppliersView(QWidget):
             return
 
         confirm = QMessageBox.question(
-            self, "Confirm Delete", "Are you sure you want to delete this supplier? This might affect invoice and outstanding balance records.",
+            self, "Confirm Delete", "Are you sure you want to delete this supplier?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if confirm == QMessageBox.Yes:
             session = Session()
             try:
+                from models import PurchaseMaster, PurchaseReturnMaster, Payment, PurchaseOrderMaster
+                from database import record_audit_log
                 supp = session.query(Supplier).get(supp_id)
                 if supp:
+                    pur_cnt = session.query(PurchaseMaster).filter_by(supplier_id=supp.id).count()
+                    pr_cnt = session.query(PurchaseReturnMaster).filter_by(supplier_id=supp.id).count()
+                    po_cnt = session.query(PurchaseOrderMaster).filter_by(supplier_id=supp.id).count()
+                    pay_cnt = session.query(Payment).filter_by(party_type='supplier', party_id=supp.id).count()
+                    if pur_cnt + pr_cnt + po_cnt + pay_cnt > 0 or abs(float(supp.outstanding_balance or 0.0)) > 0.01:
+                        QMessageBox.warning(
+                            self, "Cannot Delete Supplier",
+                            f"Supplier '{supp.name}' has linked transactions (Purchases: {pur_cnt}, Returns: {pr_cnt}, POs: {po_cnt}, Payments: {pay_cnt}) or non-zero balance."
+                        )
+                        return
+                    s_name = supp.name
                     session.delete(supp)
+                    record_audit_log(session, "DELETE_SUPPLIER", "Supplier", entity_id=supp_id, summary=f"Deleted Supplier {s_name}")
                     session.commit()
                     self.refresh_data()
             except Exception as e:

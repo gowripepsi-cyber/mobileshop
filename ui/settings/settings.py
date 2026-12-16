@@ -271,7 +271,7 @@ class SettingsView(QWidget):
 
         card = QFrame()
         card.setProperty("class", "CardFrame")
-        card.setMinimumWidth(820)
+        card.setMinimumWidth(420)
         card.setMaximumWidth(880)
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(20, 20, 20, 20)
@@ -542,11 +542,11 @@ class SettingsView(QWidget):
         self.login_company_toggle_btn = QPushButton()
         self.login_company_toggle_btn.setFixedHeight(34)
         self.login_company_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.login_company_toggle_btn.setToolTip("Enable or disable Company selection combo and + New Company button on the Login screen")
+        self.login_company_toggle_btn.setToolTip("Enable or disable Company selection dropdown on the Login screen (or press F6 on Login)")
         self.login_company_toggle_btn.clicked.connect(self.toggle_login_company_controls)
         from ui.company_dialog import style_login_company_toggle_btn
         style_login_company_toggle_btn(self.login_company_toggle_btn, is_login_company_controls_enabled())
-        form_layout.addRow("Login Company Combo & +New:", self.login_company_toggle_btn)
+        form_layout.addRow("Login Company Selector:", self.login_company_toggle_btn)
 
         card_layout.addLayout(form_layout)
         container_layout.addWidget(card)
@@ -733,7 +733,7 @@ class SettingsView(QWidget):
         # -------------------------------------------------------------
         danger_frame = QFrame()
         danger_frame.setProperty("class", "CardFrame")
-        danger_frame.setStyleSheet("QFrame { border: 1.5px solid #ef4444; background-color: #1a0b0b; border-radius: 10px; }")
+        danger_frame.setStyleSheet("QFrame { border: 1.5px solid #ef4444; background-color: #fef2f2; border-radius: 10px; }")
         danger_frame.setMinimumWidth(320)
         danger_frame.setMaximumWidth(850)
         danger_layout = QVBoxLayout(danger_frame)
@@ -755,7 +755,7 @@ class SettingsView(QWidget):
             "🛡️ <b>Automatic Safety Backup:</b> A timestamped backup will automatically be saved to your <i>backups</i> folder before any deletion takes place, so your current data can always be recovered if needed."
         )
         danger_desc.setWordWrap(True)
-        danger_desc.setStyleSheet("color: #fca5a5; font-size: 12px; border: none; background: transparent; line-height: 1.4;")
+        danger_desc.setStyleSheet("color: #7f1d1d; font-size: 12px; border: none; background: transparent; line-height: 1.4;")
         danger_layout.addWidget(danger_desc)
 
         danger_layout.addSpacing(5)
@@ -847,6 +847,13 @@ class SettingsView(QWidget):
         if not name or not contact:
             QMessageBox.warning(self, "Validation Error", "Shop name and contact number are mandatory.")
             return
+
+        if gst:
+            from utils.formatters import validate_gstin
+            ok_gst, gst_msg = validate_gstin(gst, allow_empty=True)
+            if not ok_gst:
+                QMessageBox.warning(self, "Invalid GSTIN", gst_msg)
+                return
 
         session = Session()
         try:
@@ -1046,6 +1053,8 @@ class SettingsView(QWidget):
                 session.add(t_setting)
             else:
                 t_setting.value = self.selected_theme_color
+            from database import record_audit_log
+            record_audit_log(session, "UPDATE_THEME", "Setting", summary=f"Theme color changed to {self.selected_theme_color}", username=self._get_current_username())
             session.commit()
         except Exception as e:
             session.rollback()
@@ -1141,14 +1150,15 @@ class SettingsView(QWidget):
             if hasattr(main_window, 'user_data') and main_window.user_data:
                 username = main_window.user_data['username']
 
-            hashed_old = get_hash(old_pass)
-            user = session.query(User).filter_by(username=username, password_hash=hashed_old).first()
-            if not user:
+            from database import verify_password, record_audit_log
+            user = session.query(User).filter_by(username=username).first()
+            if not user or not verify_password(old_pass, user.password_hash):
                 QMessageBox.warning(self, "Validation Error", "Incorrect current password.")
                 session.close()
                 return
 
             user.password_hash = get_hash(new_pass)
+            record_audit_log(session, "CHANGE_PASSWORD", "User", entity_id=user.id, summary=f"Password updated for '{username}'", username=username, user_id=user.id)
             session.commit()
             QMessageBox.information(self, "Success", "Password updated successfully.")
             
@@ -1284,10 +1294,21 @@ class SettingsView(QWidget):
             # Run restore
             success, msg = restore_db(file_path)
             if success:
+                from database import record_audit_log
+                s_log = Session()
+                try:
+                    record_audit_log(s_log, "RESTORE", "Database", summary=f"Restored DB from {os.path.basename(file_path)}", username=self._get_current_username())
+                    s_log.commit()
+                except Exception:
+                    s_log.rollback()
+                finally:
+                    s_log.close()
                 QMessageBox.information(self, "Restore Completed", msg)
                 # Terminate the application immediately so user restarts
                 main_window = self.window()
-                main_window.close()
+                if main_window:
+                    main_window._skip_exit_backup = True
+                    main_window.close()
             else:
                 QMessageBox.critical(self, "Restore Failed", msg)
 
@@ -1399,7 +1420,7 @@ class SettingsView(QWidget):
         # -------------------------------------------------------------
         danger_frame = QFrame()
         danger_frame.setProperty("class", "CardFrame")
-        danger_frame.setStyleSheet("QFrame { border: 1px solid #ef4444; background-color: #1a0b0b; }")
+        danger_frame.setStyleSheet("QFrame { border: 1px solid #ef4444; background-color: #fef2f2; border-radius: 10px; }")
         danger_frame.setMinimumWidth(320)
         danger_frame.setMaximumWidth(850)
         danger_layout = QVBoxLayout(danger_frame)
@@ -1412,7 +1433,7 @@ class SettingsView(QWidget):
 
         danger_desc = QLabel("Wiping all database data will delete all customers, suppliers, products, stock, cash/bank transactions, money transfers, and company settings. This action is permanent and cannot be undone.")
         danger_desc.setWordWrap(True)
-        danger_desc.setStyleSheet("color: #f87171; font-size: 12px; border: none; background: transparent;")
+        danger_desc.setStyleSheet("color: #7f1d1d; font-size: 12px; border: none; background: transparent;")
         danger_layout.addWidget(danger_desc)
 
         self.wipe_btn = QPushButton(f"⚠️ {tr('Factory Restore (Delete All Data)')}")
@@ -1468,8 +1489,9 @@ class SettingsView(QWidget):
             return
 
         # 1. Automatic safety backup before dropping data
+        from database import get_company_backups_dir, record_audit_log
         active_db_file = get_active_db_path()
-        backup_dir = os.path.join(os.path.dirname(os.path.abspath(active_db_file)), "backups")
+        backup_dir = get_company_backups_dir()
         os.makedirs(backup_dir, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         safety_backup = os.path.join(backup_dir, f"auto_backup_before_factory_restore_{ts}.db")
@@ -1490,6 +1512,21 @@ class SettingsView(QWidget):
             Base.metadata.drop_all(database.engine)
             init_db()
 
+            s_log = Session()
+            try:
+                record_audit_log(
+                    s_log,
+                    "FACTORY_RESTORE",
+                    "Database",
+                    summary=f"Factory restore completed; safety backup at {os.path.basename(safety_backup)}",
+                    username=self._get_current_username(),
+                )
+                s_log.commit()
+            except Exception:
+                s_log.rollback()
+            finally:
+                s_log.close()
+
             QMessageBox.information(
                 self,
                 tr("Factory Restore Completed"),
@@ -1502,7 +1539,9 @@ class SettingsView(QWidget):
                    f"The application will now close. Please restart it to log in with clean data.")
             )
             main_window = self.window()
-            main_window.close()
+            if main_window:
+                main_window._skip_exit_backup = True
+                main_window.close()
         except Exception as e:
             QMessageBox.critical(self, tr("Error"), tr(f"Failed to perform factory restore: {e}"))
         finally:

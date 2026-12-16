@@ -11,20 +11,23 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QDate
 from PySide6.QtGui import QColor, QFont
+from sqlalchemy import func, or_
 from sqlalchemy.orm import joinedload
 
-from database import Session, validate_period_open, record_audit_log
+from database import Session, validate_period_open, record_audit_log, get_current_user
 from models import (
     Account, JournalEntry, JournalLine, AuditLog,
     SalesMaster, SalesReturnMaster, PurchaseMaster, PurchaseReturnMaster,
-    Setting, Product
+    Setting, Product, ServiceJob, Customer
 )
 from utils.accounting import (
     ensure_default_accounts, post_journal_voucher, sync_missing_journal_vouchers,
     compute_trial_balance, compute_profit_and_loss, compute_balance_sheet,
-    compute_aging_report
+    compute_aging_report, compute_cash_flow_statement, compute_day_book,
+    compute_account_ledger, close_financial_year
 )
 from utils.formatters import format_inr, calculate_gst_line, effective_sale_tax_mode
+from utils.permissions import has_permission
 
 
 def _style_exec_table(tbl):
@@ -113,6 +116,7 @@ def build_gst_compliance_data(session, from_dt, to_dt):
     b2b_rows, b2cl_rows, cdnr_rows = [], [], []
     b2cs_map = {}
     hsn_map = {}
+    b2b_inv_items = {}
 
     def _add_hsn(hsn, uqc, qty, taxable, igst, cgst, sgst, val, sign=1.0):
         key = ((hsn or "NA").strip() or "NA", (uqc or "NOS").strip().upper() or "NOS")
@@ -162,21 +166,12 @@ def build_gst_compliance_data(session, from_dt, to_dt):
             "Total GST": round(s_gst, 2),
             "Invoice Total": round(float(s.total_amount or 0.0), 2),
         }
-        if len(cust_gstin) == 15:
+        is_b2b = len(cust_gstin) == 15
+        if is_b2b:
             b2b_rows.append(row_base)
+            b2b_inv_items[s.invoice_number] = {}
         elif is_inter and float(s.total_amount or 0.0) > 250000.0:
             b2cl_rows.append(row_base)
-        else:
-            b2cs_key = ("OE", pos, "Inter-State" if is_inter else "Intra-State")
-            b2cs_e = b2cs_map.setdefault(b2cs_key, {
-                "Type": "OE", "POS": pos, "Supply Type": b2cs_key[2],
-                "Taxable Value": 0.0, "CGST": 0.0, "SGST": 0.0, "IGST": 0.0, "Total GST": 0.0
-            })
-            b2cs_e["Taxable Value"] = round(b2cs_e["Taxable Value"] + s_taxable, 2)
-            b2cs_e["CGST"] = round(b2cs_e["CGST"] + s_cgst, 2)
-            b2cs_e["SGST"] = round(b2cs_e["SGST"] + s_sgst, 2)
-            b2cs_e["IGST"] = round(b2cs_e["IGST"] + s_igst, 2)
-            b2cs_e["Total GST"] = round(b2cs_e["Total GST"] + s_gst, 2)
 
         for it in (s.items or []):
             r_raw = float(getattr(it, "gst_rate", 0.0) or 0.0)
@@ -204,8 +199,73 @@ def build_gst_compliance_data(session, from_dt, to_dt):
             sales_slab[r_match]["igst"] += it_i
             sales_slab[r_match]["total_gst"] += it_gst
 
+            if is_b2b:
+                bucket = b2b_inv_items[s.invoice_number].setdefault(r_match, {"txval": 0.0, "camt": 0.0, "samt": 0.0, "iamt": 0.0})
+                bucket["txval"] = round(bucket["txval"] + it_tx, 2)
+                bucket["camt"] = round(bucket["camt"] + it_c, 2)
+                bucket["samt"] = round(bucket["samt"] + it_s, 2)
+                bucket["iamt"] = round(bucket["iamt"] + it_i, 2)
+            elif not (is_inter and float(s.total_amount or 0.0) > 250000.0):
+                b2cs_key = ("OE", pos, "INTER" if is_inter else "INTRA", r_match)
+                b2cs_e = b2cs_map.setdefault(b2cs_key, {
+                    "Type": "OE", "POS": pos, "Supply Type": "Inter-State" if is_inter else "Intra-State",
+                    "GST Rate": r_match, "Taxable Value": 0.0, "CGST": 0.0, "SGST": 0.0, "IGST": 0.0, "Total GST": 0.0
+                })
+                b2cs_e["Taxable Value"] = round(b2cs_e["Taxable Value"] + it_tx, 2)
+                b2cs_e["CGST"] = round(b2cs_e["CGST"] + it_c, 2)
+                b2cs_e["SGST"] = round(b2cs_e["SGST"] + it_s, 2)
+                b2cs_e["IGST"] = round(b2cs_e["IGST"] + it_i, 2)
+                b2cs_e["Total GST"] = round(b2cs_e["Total GST"] + it_gst, 2)
+
             hsn = getattr(it, "hsn_code", None) or prod_hsn.get(it.product_id, "")
             _add_hsn(hsn, getattr(it, "unit", "NOS"), it.qty, it_tx, it_i, it_c, it_s, it_tx + it_gst, sign=1.0)
+
+        if not (s.items or []) and not is_b2b and not (is_inter and float(s.total_amount or 0.0) > 250000.0):
+            b2cs_key = ("OE", pos, "INTER" if is_inter else "INTRA", 18.0)
+            b2cs_e = b2cs_map.setdefault(b2cs_key, {
+                "Type": "OE", "POS": pos, "Supply Type": "Inter-State" if is_inter else "Intra-State",
+                "GST Rate": 18.0, "Taxable Value": 0.0, "CGST": 0.0, "SGST": 0.0, "IGST": 0.0, "Total GST": 0.0
+            })
+            b2cs_e["Taxable Value"] = round(b2cs_e["Taxable Value"] + s_taxable, 2)
+            b2cs_e["CGST"] = round(b2cs_e["CGST"] + s_cgst, 2)
+            b2cs_e["SGST"] = round(b2cs_e["SGST"] + s_sgst, 2)
+            b2cs_e["IGST"] = round(b2cs_e["IGST"] + s_igst, 2)
+            b2cs_e["Total GST"] = round(b2cs_e["Total GST"] + s_gst, 2)
+
+    # Include GST-enabled Service & Repair Invoices in Outward Supplies (GSTR-1/3B/HSN)
+    gst_services = session.query(ServiceJob).filter(
+        ServiceJob.gst_enabled == True,
+        func.date(ServiceJob.created_at) >= from_dt,
+        func.date(ServiceJob.created_at) <= to_dt,
+    ).all()
+    for job in gst_services:
+        j_gst = float(getattr(job, "total_gst", 0.0) or 0.0)
+        j_tx = float(getattr(job, "taxable_amount", 0.0) or 0.0)
+        if j_tx <= 0:
+            j_tx = max(0.0, float(job.total_amount or 0.0) - j_gst)
+        j_c = round(j_gst / 2.0, 2)
+        j_s = round(j_gst - j_c, 2)
+        r_raw = float(getattr(job, "gst_rate", 18.0) or 18.0)
+        r_match = min(slabs, key=lambda x: abs(x - r_raw))
+        net_s_taxable += j_tx
+        net_s_cgst += j_c
+        net_s_sgst += j_s
+        net_s_gst += j_gst
+        sales_slab[r_match]["taxable"] += j_tx
+        sales_slab[r_match]["cgst"] += j_c
+        sales_slab[r_match]["sgst"] += j_s
+        sales_slab[r_match]["total_gst"] += j_gst
+        b2cs_key = ("OE", supp_pos, "INTRA", r_match)
+        b2cs_e = b2cs_map.setdefault(b2cs_key, {
+            "Type": "OE", "POS": supp_pos, "Supply Type": "Intra-State",
+            "GST Rate": r_match, "Taxable Value": 0.0, "CGST": 0.0, "SGST": 0.0, "IGST": 0.0, "Total GST": 0.0
+        })
+        b2cs_e["Taxable Value"] = round(b2cs_e["Taxable Value"] + j_tx, 2)
+        b2cs_e["CGST"] = round(b2cs_e["CGST"] + j_c, 2)
+        b2cs_e["SGST"] = round(b2cs_e["SGST"] + j_s, 2)
+        b2cs_e["Total GST"] = round(b2cs_e["Total GST"] + j_gst, 2)
+        sac = (getattr(job, "sac_code", None) or "998729").strip() or "998729"
+        _add_hsn(sac, "SER", 1.0, j_tx, 0.0, j_c, j_s, j_tx + j_gst, sign=1.0)
 
     # Subtract Credit Notes (Sales Returns) from GSTR-1 Liability
     for sr in sales_returns:
@@ -277,7 +337,7 @@ def build_gst_compliance_data(session, from_dt, to_dt):
             purch_slab[r_match]["igst"] += i_i
             purch_slab[r_match]["total_gst"] += i_g
 
-    # Subtract Debit Notes (Purchase Returns) from ITC
+    # Subtract Debit Notes (Purchase Returns) from ITC using actual item slabs
     for pr in purchase_returns:
         pr_tx = float(getattr(pr, "taxable_amount", 0.0) or 0.0)
         pr_c = float(getattr(pr, "total_cgst", 0.0) or 0.0)
@@ -289,11 +349,28 @@ def build_gst_compliance_data(session, from_dt, to_dt):
         net_p_sgst -= pr_s
         net_p_igst -= pr_i
         net_p_gst -= pr_g
-        purch_slab[18.0]["taxable"] -= pr_tx
-        purch_slab[18.0]["cgst"] -= pr_c
-        purch_slab[18.0]["sgst"] -= pr_s
-        purch_slab[18.0]["igst"] -= pr_i
-        purch_slab[18.0]["total_gst"] -= pr_g
+        if getattr(pr, "items", None):
+            for pr_it in pr.items:
+                r_raw = float(getattr(pr_it, "gst_rate", 0.0) or 0.0)
+                r_match = min(slabs, key=lambda x: abs(x - r_raw))
+                it_tx = float(getattr(pr_it, "taxable_value", 0.0) or 0.0)
+                it_c = float(getattr(pr_it, "cgst_amount", 0.0) or 0.0)
+                it_s = float(getattr(pr_it, "sgst_amount", 0.0) or 0.0)
+                it_i = float(getattr(pr_it, "igst_amount", 0.0) or 0.0)
+                it_g = float(getattr(pr_it, "tax_amount", 0.0) or 0.0)
+                purch_slab[r_match]["taxable"] -= it_tx
+                purch_slab[r_match]["cgst"] -= it_c
+                purch_slab[r_match]["sgst"] -= it_s
+                purch_slab[r_match]["igst"] -= it_i
+                purch_slab[r_match]["total_gst"] -= it_g
+        else:
+            r_est = round((pr_g / pr_tx) * 100.0, 2) if pr_tx > 0 else 18.0
+            r_match = min(slabs, key=lambda x: abs(x - r_est))
+            purch_slab[r_match]["taxable"] -= pr_tx
+            purch_slab[r_match]["cgst"] -= pr_c
+            purch_slab[r_match]["sgst"] -= pr_s
+            purch_slab[r_match]["igst"] -= pr_i
+            purch_slab[r_match]["total_gst"] -= pr_g
         cdnr_rows.append({
             "Note Type": "Debit Note (Purchase Return)",
             "Note No": pr.return_number,
@@ -338,6 +415,32 @@ def build_gst_compliance_data(session, from_dt, to_dt):
     fp = to_dt.strftime("%m%Y")
     b2b_grouped = {}
     for r in b2b_rows:
+        slab_items = b2b_inv_items.get(r["Invoice No"], {})
+        if slab_items:
+            itms = [
+                {
+                    "num": idx_i + 1,
+                    "itm_det": {
+                        "rt": rt_k,
+                        "txval": vals["txval"],
+                        "iamt": vals["iamt"],
+                        "camt": vals["camt"],
+                        "samt": vals["samt"],
+                    },
+                }
+                for idx_i, (rt_k, vals) in enumerate(sorted(slab_items.items()))
+            ]
+        else:
+            itms = [{
+                "num": 1,
+                "itm_det": {
+                    "rt": 18.0,
+                    "txval": r["Taxable Value"],
+                    "iamt": r["IGST"],
+                    "camt": r["CGST"],
+                    "samt": r["SGST"],
+                },
+            }]
         b2b_grouped.setdefault(r["GSTIN"], []).append({
             "inum": r["Invoice No"],
             "idt": datetime.datetime.strptime(r["Date"], "%Y-%m-%d").strftime("%d-%m-%Y"),
@@ -345,11 +448,39 @@ def build_gst_compliance_data(session, from_dt, to_dt):
             "pos": r["POS"],
             "rchrg": "N",
             "inv_typ": "R",
-            "txval": r["Taxable Value"],
-            "iamt": r["IGST"],
-            "camt": r["CGST"],
-            "samt": r["SGST"],
+            "itms": itms,
         })
+
+    b2cs_gstn = [
+        {
+            "sply_ty": "INTER" if v["Supply Type"] == "Inter-State" else "INTRA",
+            "rt": v.get("GST Rate", 18.0),
+            "typ": v["Type"],
+            "pos": v["POS"],
+            "txval": v["Taxable Value"],
+            "iamt": v["IGST"],
+            "camt": v["CGST"],
+            "samt": v["SGST"],
+        }
+        for v in b2cs_map.values()
+    ]
+
+    gstr1_cdnr = [
+        {
+            "ctin": n["GSTIN"],
+            "nt": [{
+                "ntty": "C" if "Credit" in n["Note Type"] else "D",
+                "nt_num": n["Note No"],
+                "nt_dt": datetime.datetime.strptime(n["Date"], "%Y-%m-%d").strftime("%d-%m-%Y"),
+                "val": n["Note Total"],
+                "txval": n["Taxable Value"],
+                "iamt": n["IGST"],
+                "camt": n["CGST"],
+                "samt": n["SGST"],
+            }],
+        }
+        for n in cdnr_rows if len(n.get("GSTIN", "")) == 15 and "Credit" in n.get("Note Type", "")
+    ]
 
     gstr1_json = {
         "gstin": supplier_gstin,
@@ -357,14 +488,30 @@ def build_gst_compliance_data(session, from_dt, to_dt):
         "version": "GST3.0.4",
         "b2b": [{"ctin": ctin, "inv": invs} for ctin, invs in b2b_grouped.items()],
         "b2cl": b2cl_rows,
-        "b2cs": list(b2cs_map.values()),
-        "cdnr": cdnr_rows,
+        "b2cs": b2cs_gstn,
+        "cdnr": gstr1_cdnr,
         "hsn": {"data": list(hsn_map.values())},
     }
 
     eway_bills = []
     for s in sales:
         if float(s.total_amount or 0.0) >= 50000.0 or (getattr(s, "dispatch_doc_no", None)):
+            cust_gstin = (getattr(s.customer, "gst", "") or "").strip().upper() if s.customer else ""
+            to_state = int(_extract_state_code(cust_gstin, supp_pos))
+            from_state = int(supp_pos) if str(supp_pos).isdigit() else 33
+            item_list = [
+                {
+                    "productName": getattr(it, "product_name", "") or "Item",
+                    "hsnCode": int((getattr(it, "hsn_code", None) or prod_hsn.get(it.product_id, "8517") or "8517")[:8]) if str(getattr(it, "hsn_code", None) or prod_hsn.get(it.product_id, "8517") or "8517").isdigit() else 8517,
+                    "quantity": float(it.qty or 0.0),
+                    "qtyUnit": (getattr(it, "unit", None) or "NOS")[:3].upper(),
+                    "taxableAmount": round(float(getattr(it, "taxable_value", 0.0) or 0.0), 2),
+                    "cgstRate": float(getattr(it, "gst_rate", 0.0) or 0.0) / 2.0 if getattr(s, "gst_type", "CGST+SGST") == "CGST+SGST" else 0.0,
+                    "sgstRate": float(getattr(it, "gst_rate", 0.0) or 0.0) / 2.0 if getattr(s, "gst_type", "CGST+SGST") == "CGST+SGST" else 0.0,
+                    "igstRate": float(getattr(it, "gst_rate", 0.0) or 0.0) if getattr(s, "gst_type", "CGST+SGST") != "CGST+SGST" else 0.0,
+                }
+                for it in (s.items or [])
+            ]
             eway_bills.append({
                 "supplyType": "O",
                 "subSupplyType": 1,
@@ -373,8 +520,13 @@ def build_gst_compliance_data(session, from_dt, to_dt):
                 "docDate": s.date.strftime("%d/%m/%Y"),
                 "fromGstin": supplier_gstin or "URP",
                 "fromTrdName": shop_info.get("shop_name", ""),
-                "toGstin": (getattr(s.customer, "gst", "") or "").strip().upper() or "URP",
+                "fromStateCode": from_state,
+                "fromPincode": 600001,
+                "toGstin": cust_gstin or "URP",
                 "toTrdName": s.customer.name if s.customer else "Customer",
+                "toStateCode": to_state,
+                "toPincode": 600001,
+                "hsnCode": item_list[0]["hsnCode"] if item_list else 8517,
                 "totalValue": round(float(getattr(s, "taxable_amount", 0.0) or 0.0), 2),
                 "cgstValue": round(float(getattr(s, "total_cgst", 0.0) or 0.0), 2),
                 "sgstValue": round(float(getattr(s, "total_sgst", 0.0) or 0.0), 2),
@@ -382,12 +534,14 @@ def build_gst_compliance_data(session, from_dt, to_dt):
                 "totInvValue": round(float(s.total_amount or 0.0), 2),
                 "transporterName": getattr(s, "dispatched_through", "") or "",
                 "transDocNo": getattr(s, "dispatch_doc_no", "") or "",
+                "itemList": item_list,
             })
 
     eway_json = {"version": "1.0.0421", "billLists": eway_bills}
 
     return {
         "sales": sales,
+        "services": gst_services,
         "sales_returns": sales_returns,
         "purchases": purchases,
         "purchase_returns": purchase_returns,
@@ -743,10 +897,14 @@ class FinancialStatementsTab(QWidget):
         btn_xls = QPushButton("Export Excel")
         btn_xls.setProperty("class", "btn-success")
         btn_xls.clicked.connect(self.export_all_excel)
+        btn_close_fy = QPushButton("🔒 Close FY")
+        btn_close_fy.setProperty("class", "btn-danger")
+        btn_close_fy.clicked.connect(self.handle_close_fy)
 
         bar.addWidget(btn_gen)
         bar.addWidget(btn_pdf)
         bar.addWidget(btn_xls)
+        bar.addWidget(btn_close_fy)
         bar.addStretch()
         layout.addLayout(bar)
 
@@ -779,8 +937,10 @@ class FinancialStatementsTab(QWidget):
 
         self.subtabs = QTabWidget()
 
-        self.tb_table = QTableWidget(0, 6)
-        self.tb_table.setHorizontalHeaderLabels(["Code", "Account", "Type", "Period Dr (₹)", "Period Cr (₹)", "Closing (Dr/Cr)"])
+        self.tb_table = QTableWidget(0, 8)
+        self.tb_table.setHorizontalHeaderLabels([
+            "Code", "Account", "Type", "Opening Dr/Cr", "Period Dr (₹)", "Period Cr (₹)", "Closing Dr (₹)", "Closing Cr (₹)"
+        ])
         self.tb_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         _style_exec_table(self.tb_table)
         self.subtabs.addTab(self.tb_table, "Trial Balance")
@@ -799,7 +959,117 @@ class FinancialStatementsTab(QWidget):
         _style_exec_table(self.bs_table)
         self.subtabs.addTab(self.bs_table, "Balance Sheet")
 
+        # Day Book Sub-tab
+        db_tab = QWidget()
+        db_l = QVBoxLayout(db_tab)
+        db_l.setContentsMargins(6, 6, 6, 6)
+        db_bar = QHBoxLayout()
+        db_bar.addWidget(QLabel("Voucher Type:"))
+        self.db_type_cb = QComboBox()
+        self.db_type_cb.addItems([
+            "All", "Sales", "Purchase", "Service", "CreditNote", "DebitNote",
+            "Receipt", "Payment", "Contra", "Expense", "Salary",
+            "MoneyTransfer", "OpeningStock", "StockAdj", "Journal", "Closing"
+        ])
+        self.db_type_cb.currentIndexChanged.connect(self.refresh_data)
+        db_bar.addWidget(self.db_type_cb)
+        db_bar.addStretch()
+        db_l.addLayout(db_bar)
+        self.db_table = QTableWidget(0, 6)
+        self.db_table.setHorizontalHeaderLabels(["Date", "Voucher #", "Type", "Narration", "Debit (₹)", "Credit (₹)"])
+        self.db_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        _style_exec_table(self.db_table)
+        db_l.addWidget(self.db_table, 1)
+        self.subtabs.addTab(db_tab, "Day Book")
+
+        # Cash Flow Statement Sub-tab
+        self.cf_table = QTableWidget(0, 3)
+        self.cf_table.setHorizontalHeaderLabels(["Activity", "Particulars", "Amount (₹)"])
+        self.cf_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.cf_table.setColumnWidth(2, 180)
+        _style_exec_table(self.cf_table)
+        self.subtabs.addTab(self.cf_table, "Cash Flow")
+
+        # Account General Ledger Sub-tab
+        gl_tab = QWidget()
+        gl_l = QVBoxLayout(gl_tab)
+        gl_l.setContentsMargins(6, 6, 6, 6)
+        gl_bar = QHBoxLayout()
+        gl_bar.addWidget(QLabel("Select Account:"))
+        self.gl_acc_cb = QComboBox()
+        self.gl_acc_cb.currentIndexChanged.connect(self._refresh_account_ledger)
+        gl_bar.addWidget(self.gl_acc_cb, 1)
+        self.gl_open_lbl = QLabel("Opening: ₹0.00 | Closing: ₹0.00")
+        self.gl_open_lbl.setStyleSheet("font-weight: 700; color: #0f766e;")
+        gl_bar.addWidget(self.gl_open_lbl)
+        gl_l.addLayout(gl_bar)
+        self.gl_table = QTableWidget(0, 7)
+        self.gl_table.setHorizontalHeaderLabels(["Date", "Voucher #", "Type", "Narration", "Debit (₹)", "Credit (₹)", "Balance"])
+        self.gl_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        _style_exec_table(self.gl_table)
+        gl_l.addWidget(self.gl_table, 1)
+        self.subtabs.addTab(gl_tab, "Account Ledger")
+
         layout.addWidget(self.subtabs, 1)
+
+    def handle_close_fy(self):
+        mw = self.window()
+        udata = getattr(mw, "user_data", None)
+        if udata and not has_permission(udata, "accounting", "add"):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to post Financial Year Closing entries.")
+            return
+        t_dt = self.to_dt.date().toPython()
+        confirm = QMessageBox.question(
+            self, "Confirm Financial Year Close",
+            f"Close Financial Year up to {t_dt.strftime('%Y-%m-%d')}?\nThis transfers net P&L revenue/expenses into Retained Earnings (3002).",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        session = Session()
+        try:
+            u_info = get_current_user() or {}
+            ok, msg = close_financial_year(session, t_dt, created_by=u_info.get("username", "admin"))
+            if ok:
+                session.commit()
+                QMessageBox.information(self, "Financial Year Closed", msg)
+                self.refresh_data()
+            else:
+                session.rollback()
+                QMessageBox.warning(self, "FY Close", msg)
+        except Exception as e:
+            session.rollback()
+            QMessageBox.critical(self, "Error", f"Failed to close FY: {e}")
+        finally:
+            session.close()
+
+    def _refresh_account_ledger(self):
+        code = self.gl_acc_cb.currentData() if hasattr(self, "gl_acc_cb") else None
+        if not code:
+            return
+        f_dt = self.from_dt.date().toPython()
+        t_dt = self.to_dt.date().toPython()
+        session = Session()
+        try:
+            data = compute_account_ledger(session, code, f_dt, t_dt)
+            rows = data.get("rows", [])
+            self.gl_table.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                bal_str = f"₹{format_inr(abs(r['balance']))} {r['balance_side']}"
+                self.gl_table.setItem(i, 0, QTableWidgetItem(r["date"].strftime("%Y-%m-%d")))
+                self.gl_table.setItem(i, 1, QTableWidgetItem(r["voucher_number"]))
+                self.gl_table.setItem(i, 2, QTableWidgetItem(r["voucher_type"]))
+                self.gl_table.setItem(i, 3, QTableWidgetItem(r["narration"]))
+                self.gl_table.setItem(i, 4, _right_item(format_inr(r["debit"]) if r["debit"] else "-"))
+                self.gl_table.setItem(i, 5, _right_item(format_inr(r["credit"]) if r["credit"] else "-"))
+                self.gl_table.setItem(i, 6, _right_item(bal_str, bold=True))
+            op = data.get("opening_balance", 0.0)
+            cl = data.get("closing_balance", 0.0)
+            op_s = f"₹{format_inr(abs(op))} {'Dr' if op >= 0 else 'Cr'}"
+            cl_s = f"₹{format_inr(abs(cl))} {'Dr' if cl >= 0 else 'Cr'}"
+            self.gl_open_lbl.setText(f"Opening: {op_s} | Closing: {cl_s}")
+        finally:
+            session.close()
 
     def refresh_data(self):
         f_dt = self.from_dt.date().toPython()
@@ -809,25 +1079,33 @@ class FinancialStatementsTab(QWidget):
             tb = compute_trial_balance(session, f_dt, t_dt)
             rows = tb["rows"]
             self.tb_table.setRowCount(len(rows) + 1)
+            tot_p_dr = 0.0
+            tot_p_cr = 0.0
             for i, r in enumerate(rows):
-                c_txt = f"{format_inr(r['closing_dr'])} Dr" if r["closing_dr"] > 0 else f"{format_inr(r['closing_cr'])} Cr"
+                tot_p_dr += r["period_dr"]
+                tot_p_cr += r["period_cr"]
+                o_txt = f"{format_inr(r['opening_dr'])} Dr" if r["opening_dr"] > 0 else (f"{format_inr(r['opening_cr'])} Cr" if r["opening_cr"] > 0 else "-")
                 self.tb_table.setItem(i, 0, QTableWidgetItem(r["code"]))
                 self.tb_table.setItem(i, 1, QTableWidgetItem(r["name"]))
                 self.tb_table.setItem(i, 2, QTableWidgetItem(r["account_type"]))
-                self.tb_table.setItem(i, 3, _right_item(format_inr(r["period_dr"])))
-                self.tb_table.setItem(i, 4, _right_item(format_inr(r["period_cr"])))
-                self.tb_table.setItem(i, 5, _right_item(c_txt, bold=True))
+                self.tb_table.setItem(i, 3, _right_item(o_txt))
+                self.tb_table.setItem(i, 4, _right_item(format_inr(r["period_dr"])))
+                self.tb_table.setItem(i, 5, _right_item(format_inr(r["period_cr"])))
+                self.tb_table.setItem(i, 6, _right_item(format_inr(r["closing_dr"]), bold=True))
+                self.tb_table.setItem(i, 7, _right_item(format_inr(r["closing_cr"]), bold=True))
             tr = len(rows)
             tot_lbl = QTableWidgetItem("TOTAL TRIAL BALANCE")
             f_b = tot_lbl.font()
             f_b.setBold(True)
             tot_lbl.setFont(f_b)
-            self.tb_table.setItem(tr, 1, tot_lbl)
-            self.tb_table.setItem(tr, 3, _right_item(format_inr(tb["total_closing_dr"]), bold=True))
-            self.tb_table.setItem(tr, 4, _right_item(format_inr(tb["total_closing_cr"]), bold=True))
             status_txt = "BALANCED" if tb["is_balanced"] else "UNBALANCED"
-            self.tb_table.setItem(tr, 5, _right_item(status_txt, bold=True, color="#15803d" if tb["is_balanced"] else "#dc2626"))
-            for c in range(6):
+            self.tb_table.setItem(tr, 1, tot_lbl)
+            self.tb_table.setItem(tr, 2, _right_item(status_txt, bold=True, color="#15803d" if tb["is_balanced"] else "#dc2626"))
+            self.tb_table.setItem(tr, 4, _right_item(format_inr(tot_p_dr), bold=True))
+            self.tb_table.setItem(tr, 5, _right_item(format_inr(tot_p_cr), bold=True))
+            self.tb_table.setItem(tr, 6, _right_item(format_inr(tb["total_closing_dr"]), bold=True))
+            self.tb_table.setItem(tr, 7, _right_item(format_inr(tb["total_closing_cr"]), bold=True))
+            for c in range(8):
                 it = self.tb_table.item(tr, c)
                 if it:
                     it.setBackground(QColor("#f1f5f9"))
@@ -840,13 +1118,15 @@ class FinancialStatementsTab(QWidget):
                 ("Service & Repair Revenue", pl["service_income"], False),
                 ("Other Direct Income", pl["other_income"], False),
                 ("TOTAL TRADING REVENUE", pl["total_revenue"], True),
+                ("Cost of Goods Sold (COGS)", pl["cogs"], False),
                 ("Gross Purchases (Excl. GST)", pl["gross_purchases"], False),
                 ("Less: Purchase Returns / Debit Notes", -pl["purchase_returns"], False),
-                ("Net Purchases / Direct Cost", pl["net_purchases"], False),
+                ("Net Purchases", pl["net_purchases"], False),
                 ("GROSS PROFIT", pl["gross_profit"], True),
                 ("Less: Operating Expenses", pl["operating_expenses"], False),
                 ("Less: Staff Salaries & Payouts", pl["salary_expenses"], False),
                 ("Less: Inventory Shrinkage / Adjustments", pl["stock_shrinkage"], False),
+                ("Less: Total Indirect Expenses", pl["total_indirect_exp"], False),
                 ("NET PROFIT / (LOSS)", pl["net_profit"], True),
             ]
             self.pl_table.setRowCount(len(pl_rows))
@@ -867,14 +1147,19 @@ class FinancialStatementsTab(QWidget):
                 ("Asset", "Cash in Hand", bs["cash_balance"], False),
                 ("Asset", "Bank Balances", bs["bank_balance"], False),
                 ("Asset", "Accounts Receivable (Customers)", bs["receivables"], False),
+                ("Asset", "Supplier Advances", bs.get("supplier_advances", 0.0), False),
                 ("Asset", "Closing Inventory Valuation", bs["inventory_value"], False),
                 ("Asset", "GST Input Credit (Net Asset)", bs["gst_itc_asset"], False),
                 ("TOTAL", "TOTAL ASSETS", bs["total_assets"], True),
                 ("Liability", "Accounts Payable (Suppliers)", bs["payables"], False),
+                ("Liability", "Customer Advances", bs.get("customer_advances", 0.0), False),
                 ("Liability", "Net GST Output Liability", bs["gst_payable"], False),
                 ("TOTAL", "TOTAL LIABILITIES", bs["total_liabilities"], True),
+                ("Equity", "Owner Capital / Opening Equity", bs.get("capital", 0.0), False),
+                ("Equity", "Retained Earnings", bs.get("retained_earnings", 0.0), False),
                 ("Equity", "Current Period Net Profit / (Loss)", bs["net_profit"], False),
-                ("Equity", "Owner Equity & Retained Reserves", bs["equity_and_reserves"], True),
+                ("Equity", "TOTAL LIABILITIES & EQUITY", bs["total_liabilities"] + bs["equity_and_reserves"], True),
+                ("Check", "Reconciliation Difference (Assets - L&E)", bs.get("difference", 0.0), False),
             ]
             self.bs_table.setRowCount(len(bs_rows))
             for i, (cat, lbl, val, is_hdr) in enumerate(bs_rows):
@@ -892,6 +1177,61 @@ class FinancialStatementsTab(QWidget):
                 self.bs_table.setItem(i, 1, it_l)
                 self.bs_table.setItem(i, 2, it_v)
 
+            # Populate Day Book
+            vtype = self.db_type_cb.currentText() if hasattr(self, "db_type_cb") else "All"
+            db_res = compute_day_book(session, f_dt, t_dt, None if vtype == "All" else vtype)
+            db_rows = db_res.get("rows", []) if isinstance(db_res, dict) else (db_res or [])
+            self.db_table.setRowCount(len(db_rows))
+            for i, d_r in enumerate(db_rows):
+                self.db_table.setItem(i, 0, QTableWidgetItem(d_r["date"].strftime("%Y-%m-%d")))
+                self.db_table.setItem(i, 1, QTableWidgetItem(d_r["voucher_number"]))
+                self.db_table.setItem(i, 2, QTableWidgetItem(d_r["voucher_type"]))
+                self.db_table.setItem(i, 3, QTableWidgetItem(d_r["narration"]))
+                self.db_table.setItem(i, 4, _right_item(format_inr(d_r["total_debit"])))
+                self.db_table.setItem(i, 5, _right_item(format_inr(d_r["total_credit"])))
+
+            # Populate Cash Flow Statement
+            cf = compute_cash_flow_statement(session, f_dt, t_dt)
+            cf_rows = [
+                ("Opening", "Opening Cash & Bank Balance", cf["opening_cash_bank"], False),
+                ("Operating", "Operating Cash Receipts", cf["operating_inflow"], False),
+                ("Operating", "Operating Cash Payments", -cf["operating_outflow"], False),
+                ("Operating", "NET OPERATING CASH FLOW", cf["net_operating"], True),
+                ("Financing", "Financing / Capital / Transfer Net", cf["net_financing"], False),
+                ("Closing", "NET CHANGE IN CASH & BANK", cf["net_change"], True),
+                ("Closing", "CLOSING CASH & BANK BALANCE", cf["closing_cash_bank"], True),
+            ]
+            self.cf_table.setRowCount(len(cf_rows))
+            for i, (act_c, lbl, val, is_hdr) in enumerate(cf_rows):
+                it_a = QTableWidgetItem(act_c)
+                it_l = QTableWidgetItem(lbl)
+                it_v = _right_item(f"₹{format_inr(val)}", bold=is_hdr)
+                if is_hdr:
+                    for it in (it_a, it_l):
+                        f = it.font()
+                        f.setBold(True)
+                        it.setFont(f)
+                        it.setBackground(QColor("#f1f5f9"))
+                    it_v.setBackground(QColor("#f1f5f9"))
+                self.cf_table.setItem(i, 0, it_a)
+                self.cf_table.setItem(i, 1, it_l)
+                self.cf_table.setItem(i, 2, it_v)
+
+            # Populate Account Ledger dropdown
+            if hasattr(self, "gl_acc_cb"):
+                prev_code = self.gl_acc_cb.currentData()
+                self.gl_acc_cb.blockSignals(True)
+                self.gl_acc_cb.clear()
+                ensure_default_accounts(session)
+                accts = session.query(Account).filter_by(is_active=True).order_by(Account.code).all()
+                for a in accts:
+                    self.gl_acc_cb.addItem(f"{a.code} - {a.name}", a.code)
+                if prev_code:
+                    idx_a = self.gl_acc_cb.findData(prev_code)
+                    if idx_a >= 0:
+                        self.gl_acc_cb.setCurrentIndex(idx_a)
+                self.gl_acc_cb.blockSignals(False)
+
             if hasattr(self, "fs_rev_lbl"):
                 self.fs_rev_lbl.setText(f"₹{format_inr(pl['total_revenue'])}")
                 self.fs_gp_lbl.setText(f"₹{format_inr(pl['gross_profit'])}")
@@ -904,6 +1244,7 @@ class FinancialStatementsTab(QWidget):
             session.commit()
         finally:
             session.close()
+        self._refresh_account_ledger()
 
     def _extract_table(self, tbl):
         headers = [tbl.horizontalHeaderItem(c).text() for c in range(tbl.columnCount())]
@@ -914,8 +1255,10 @@ class FinancialStatementsTab(QWidget):
 
     def export_current_pdf(self):
         idx = self.subtabs.currentIndex()
-        tbl = [self.tb_table, self.pl_table, self.bs_table][idx]
-        title = ["Trial Balance", "Profit & Loss Statement", "Balance Sheet"][idx]
+        tables = [self.tb_table, self.pl_table, self.bs_table, self.db_table, self.cf_table, self.gl_table]
+        titles = ["Trial Balance", "Profit & Loss Statement", "Balance Sheet", "Day Book", "Cash Flow Statement", "Account Ledger"]
+        tbl = tables[idx] if idx < len(tables) else self.tb_table
+        title = titles[idx] if idx < len(titles) else "Financial Report"
         path, _ = QFileDialog.getSaveFileName(self, f"Save {title} PDF", f"{title.replace(' ', '_')}.pdf", "PDF Files (*.pdf)")
         if not path:
             return
@@ -935,13 +1278,18 @@ class FinancialStatementsTab(QWidget):
         if not path:
             return
         import pandas as pd
-        h1, r1 = self._extract_table(self.tb_table)
-        h2, r2 = self._extract_table(self.pl_table)
-        h3, r3 = self._extract_table(self.bs_table)
+        sheets = [
+            ("Trial Balance", self.tb_table),
+            ("Profit & Loss", self.pl_table),
+            ("Balance Sheet", self.bs_table),
+            ("Day Book", self.db_table),
+            ("Cash Flow", self.cf_table),
+            ("Account Ledger", self.gl_table),
+        ]
         with pd.ExcelWriter(path, engine="xlsxwriter") as writer:
-            pd.DataFrame(r1, columns=h1).to_excel(writer, sheet_name="Trial Balance", index=False)
-            pd.DataFrame(r2, columns=h2).to_excel(writer, sheet_name="Profit & Loss", index=False)
-            pd.DataFrame(r3, columns=h3).to_excel(writer, sheet_name="Balance Sheet", index=False)
+            for name, tbl in sheets:
+                h, r = self._extract_table(tbl)
+                pd.DataFrame(r, columns=h).to_excel(writer, sheet_name=name[:31], index=False)
         QMessageBox.information(self, "Exported", f"Excel saved to:\n{path}")
 
 
@@ -1064,15 +1412,16 @@ class AuditTrailTab(QWidget):
         q_txt = self.search_in.text().strip().lower() if hasattr(self, "search_in") else ""
         session = Session()
         try:
-            logs = session.query(AuditLog).order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).limit(300).all()
+            qry = session.query(AuditLog)
             if q_txt:
-                logs = [
-                    l for l in logs
-                    if q_txt in (l.username or "").lower()
-                    or q_txt in (l.action or "").lower()
-                    or q_txt in (l.entity_type or "").lower()
-                    or q_txt in (l.summary or "").lower()
-                ]
+                like_pat = f"%{q_txt}%"
+                qry = qry.filter(or_(
+                    AuditLog.username.ilike(like_pat),
+                    AuditLog.action.ilike(like_pat),
+                    AuditLog.entity_type.ilike(like_pat),
+                    AuditLog.summary.ilike(like_pat),
+                ))
+            logs = qry.order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).limit(500).all()
             self.table.setRowCount(len(logs))
             for i, l in enumerate(logs):
                 ts = l.timestamp.strftime("%Y-%m-%d %H:%M:%S") if l.timestamp else "-"

@@ -35,6 +35,7 @@ class Customer(Base):
     mobile = Column(String, nullable=False)
     address = Column(Text)
     gst = Column(String, nullable=True)
+    pan = Column(String, nullable=True)
     outstanding_balance = Column(Float, default=0.0)
     credit_limit = Column(Float, default=0.0)  # 0.0 = unlimited
     credit_days = Column(Integer, default=0)   # 0 = default due terms
@@ -53,6 +54,8 @@ class Supplier(Base):
     upi_id = Column(String, nullable=True)
     outstanding_balance = Column(Float, default=0.0)
     gst = Column(String, nullable=True)
+    pan = Column(String, nullable=True)
+    credit_days = Column(Integer, default=0)
     
     purchases = relationship("PurchaseMaster", back_populates="supplier")
 
@@ -70,6 +73,12 @@ class Product(Base):
     selling_price = Column(Float, default=0.0)
     stock_qty = Column(Float, default=0.0)
     low_stock_limit = Column(Integer, default=5)
+    max_stock_limit = Column(Integer, default=0)
+    reorder_qty = Column(Integer, default=0)
+    gst_rate = Column(Float, default=18.0)
+    barcode = Column(String, nullable=True)
+    is_service = Column(Boolean, default=False)
+    sac_code = Column(String, nullable=True)
     unit = Column(String, nullable=True, default='Pcs')
     sub_unit = Column(String, nullable=True)
     unit_conversion_qty = Column(Float, nullable=True)
@@ -203,6 +212,8 @@ class PurchaseMaster(Base):
     total_sgst = Column(Float, default=0.0)
     total_igst = Column(Float, default=0.0)
     total_gst = Column(Float, default=0.0)
+    discount_amount = Column(Float, default=0.0)
+    freight_charges = Column(Float, default=0.0)
     round_off = Column(Float, default=0.0)
     
     supplier = relationship("Supplier", back_populates="purchases")
@@ -264,6 +275,8 @@ class SalesMaster(Base):
     total_sgst = Column(Float, default=0.0)
     total_igst = Column(Float, default=0.0)
     total_gst = Column(Float, default=0.0)
+    invoice_discount = Column(Float, default=0.0)
+    status = Column(String, default="Active")
     round_off = Column(Float, default=0.0)
     delivery_note = Column(String, nullable=True)
     payment_terms = Column(String, nullable=True)
@@ -454,6 +467,9 @@ class BankTransaction(Base):
     source_type = Column(String, nullable=False)  # sale, purchase, service, payment, direct
     source_id = Column(Integer, nullable=True)
     description = Column(Text)
+    is_reconciled = Column(Boolean, default=False)
+    cleared_date = Column(Date, nullable=True)
+    bank_ref = Column(String, nullable=True)
     
     bank_account = relationship("BankAccount")
 
@@ -1067,6 +1083,7 @@ class QuotationMaster(Base):
     total_gst = Column(Float, default=0.0)
     round_off = Column(Float, default=0.0)
     total_amount = Column(Float, default=0.0)
+    discount = Column(Float, default=0.0)
     notes = Column(Text, nullable=True)
     converted_sales_id = Column(Integer, ForeignKey('sales_master.id'), nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.now)
@@ -1096,3 +1113,71 @@ class QuotationItem(Base):
 
     quotation = relationship("QuotationMaster", back_populates="items")
     product = relationship("Product")
+
+
+class SalesOrderMaster(Base):
+    __tablename__ = 'sales_order_master'
+    id = Column(Integer, primary_key=True)
+    so_number = Column(String, unique=True, nullable=False, index=True)
+    date = Column(Date, default=datetime.date.today)
+    expected_date = Column(Date, nullable=True)
+    customer_id = Column(Integer, ForeignKey('customers.id'), nullable=False)
+    godown_id = Column(Integer, ForeignKey('godowns.id'), nullable=True)
+    status = Column(String, default='Open')
+    total_amount = Column(Float, default=0.0)
+    notes = Column(Text, nullable=True)
+    converted_sales_id = Column(Integer, ForeignKey('sales_master.id'), nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.now)
+
+    customer = relationship("Customer")
+    godown = relationship("Godown")
+    items = relationship("SalesOrderItem", back_populates="sales_order", cascade="all, delete-orphan")
+
+
+class SalesOrderItem(Base):
+    __tablename__ = 'sales_order_items'
+    id = Column(Integer, primary_key=True)
+    sales_order_id = Column(Integer, ForeignKey('sales_order_master.id'), nullable=False)
+    product_id = Column(Integer, ForeignKey('products.id'), nullable=False)
+    qty = Column(Float, default=1.0)
+    rate = Column(Float, default=0.0)
+    unit = Column(String, nullable=True, default='Pcs')
+    gst_rate = Column(Float, default=18.0)
+
+    sales_order = relationship("SalesOrderMaster", back_populates="items")
+    product = relationship("Product")
+
+
+class ProductBatch(Base):
+    __tablename__ = 'product_batches'
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey('products.id'), nullable=False)
+    batch_no = Column(String, nullable=False, index=True)
+    expiry_date = Column(Date, nullable=True)
+    godown_id = Column(Integer, ForeignKey('godowns.id'), nullable=True)
+    qty = Column(Float, default=0.0)
+    unit_cost = Column(Float, default=0.0)
+    purchase_id = Column(Integer, ForeignKey('purchase_master.id'), nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.now)
+
+    product = relationship("Product")
+    godown = relationship("Godown")
+
+
+class RecurringExpense(Base):
+    __tablename__ = 'recurring_expenses'
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False)
+    category_id = Column(Integer, ForeignKey('expense_categories.id'), nullable=False)
+    amount = Column(Float, default=0.0)
+    frequency = Column(String, default='Monthly')
+    next_due_date = Column(Date, default=datetime.date.today)
+    last_run_date = Column(Date, nullable=True)
+    payment_mode = Column(String, default='Cash')
+    bank_id = Column(Integer, ForeignKey('bank_accounts.id'), nullable=True)
+    payee = Column(String, nullable=True)
+    notes = Column(Text, nullable=True)
+    is_active = Column(Boolean, default=True)
+
+    category = relationship("ExpenseCategory")
+    bank = relationship("BankAccount")

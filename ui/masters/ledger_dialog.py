@@ -332,10 +332,13 @@ class LedgerBreakupDialog(QDialog):
         session = Session()
         try:
             # Retrieve Settings details for PDF Header
-            s_name = session.query(Setting).filter_by(key='shop_name').first().value
-            s_contact = session.query(Setting).filter_by(key='shop_contact').first().value
-            s_address = session.query(Setting).filter_by(key='shop_address').first().value
-            s_gst = session.query(Setting).filter_by(key='shop_gst').first().value
+            def _sget_ld(k, d="N/A"):
+                r = session.query(Setting).filter_by(key=k).first()
+                return r.value if r and r.value is not None else d
+            s_name = _sget_ld('shop_name', 'Shop')
+            s_contact = _sget_ld('shop_contact')
+            s_address = _sget_ld('shop_address')
+            s_gst = _sget_ld('shop_gst')
 
             # Retrieve Party Details
             party_mobile = "N/A"
@@ -367,10 +370,12 @@ class LedgerBreakupDialog(QDialog):
                 "balance_label": "Net Outstanding Balance" if self.party_type == 'customer' else "Net Payable Balance"
             }
 
-            # Generate PDF directly without prompting
-            os.makedirs("statements", exist_ok=True)
+            # Generate PDF directly in active company statements dir
+            from database import get_company_statements_dir
+            stmt_dir = get_company_statements_dir()
+            os.makedirs(stmt_dir, exist_ok=True)
             clean_name = "".join(c for c in self.party_name if c.isalnum() or c in (' ', '_', '-')).strip().replace(' ', '_')
-            file_path = os.path.abspath(f"statements/{clean_name}_ledger.pdf")
+            file_path = os.path.abspath(os.path.join(stmt_dir, f"{clean_name}_ledger.pdf"))
 
             # Generate PDF
             generate_ledger_pdf(ledger_data, file_path)

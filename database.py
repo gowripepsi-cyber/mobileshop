@@ -131,6 +131,26 @@ def get_company_backups_dir() -> str:
     return path
 
 
+def get_company_statements_dir() -> str:
+    """Return company-scoped statements/reports output folder."""
+    comp_id = get_active_company().get("id", "default")
+    path = "statements" if comp_id == "default" else os.path.join("statements", comp_id)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+_CURRENT_USER_CTX = {"username": "system", "user_id": None}
+
+
+def set_current_user(username: str, user_id=None):
+    _CURRENT_USER_CTX["username"] = (username or "system").strip() or "system"
+    _CURRENT_USER_CTX["user_id"] = user_id
+
+
+def get_current_user() -> dict:
+    return dict(_CURRENT_USER_CTX)
+
+
 DATABASE_URL = _sqlite_url(get_active_db_path())
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
@@ -300,7 +320,35 @@ def delete_company(company_id: str):
             pass
 
 def get_hash(password: str) -> str:
-    return hashlib.sha256(password.encode('utf-8')).hexdigest()
+    """Hash password with salted PBKDF2-HMAC-SHA256."""
+    import secrets
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac('sha256', (password or '').encode('utf-8'), salt, 100000)
+    return f"pbkdf2$100000${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify password against salted PBKDF2-HMAC-SHA256 or legacy unsalted SHA-256."""
+    import hmac
+    if not stored_hash:
+        return False
+    if stored_hash.startswith("pbkdf2$"):
+        try:
+            _, iter_str, salt_hex, dk_hex = stored_hash.split("$", 3)
+            dk = hashlib.pbkdf2_hmac(
+                'sha256', (password or '').encode('utf-8'), bytes.fromhex(salt_hex), int(iter_str)
+            )
+            return hmac.compare_digest(dk.hex(), dk_hex)
+        except Exception:
+            return False
+    legacy = hashlib.sha256((password or '').encode('utf-8')).hexdigest()
+    return hmac.compare_digest(legacy, stored_hash)
+
+
+def upgrade_password_hash_if_legacy(session, user, plain_password: str):
+    """Upgrade legacy unsalted SHA-256 password hashes on successful login."""
+    if user and user.password_hash and not user.password_hash.startswith("pbkdf2$"):
+        user.password_hash = get_hash(plain_password)
 
 def get_category_code(session, category_name: str) -> str:
     category = session.query(Category).filter(Category.name.ilike(category_name.strip())).first() if category_name else None
@@ -530,6 +578,21 @@ def generate_next_quotation_number(session, doc_type: str = "Quotation") -> str:
     return _next_prefixed_number(rows, prefix)
 
 
+def generate_next_sales_order_number(session) -> str:
+    from models import SalesOrderMaster
+    return _next_prefixed_number(session.query(SalesOrderMaster.so_number).all(), "SO-")
+
+
+def generate_next_sales_invoice_number(session) -> str:
+    from models import SalesMaster
+    return _next_prefixed_number(session.query(SalesMaster.invoice_number).all(), "INV-")
+
+
+def generate_next_purchase_invoice_number(session) -> str:
+    from models import PurchaseMaster
+    return _next_prefixed_number(session.query(PurchaseMaster.invoice_number).all(), "PUR-")
+
+
 def get_accounting_lock_date(session=None):
     """Return locked-through date (datetime.date) if configured, else None."""
     own = session is None
@@ -561,12 +624,15 @@ def validate_period_open(tx_date, session=None):
     return True, ""
 
 
-def record_audit_log(session, action: str, entity_type: str, entity_id=None, summary: str = "", username: str = "system", user_id=None):
+def record_audit_log(session, action: str, entity_type: str, entity_id=None, summary: str = "", username: str = None, user_id=None):
     """Record an immutable audit entry inside the active session (non-fatal)."""
     try:
+        ctx = get_current_user()
+        uname = username if (username and username != "system") else ctx.get("username", "system")
+        uid = user_id if user_id is not None else ctx.get("user_id")
         session.add(AuditLog(
-            user_id=user_id,
-            username=username or "system",
+            user_id=uid,
+            username=uname or "system",
             action=action,
             entity_type=entity_type,
             entity_id=str(entity_id) if entity_id is not None else None,
@@ -896,6 +962,92 @@ def init_db():
                 conn.execute(text(f"ALTER TABLE {ret_tbl} ADD COLUMN total_igst REAL DEFAULT 0.0"))
             if 'total_gst' not in r_cols:
                 conn.execute(text(f"ALTER TABLE {ret_tbl} ADD COLUMN total_gst REAL DEFAULT 0.0"))
+
+    # Extended Enterprise schema columns + performance indexes
+    with engine.begin() as conn:
+        for col, ddl in [("pan", "TEXT")]:
+            if col not in [c['name'] for c in inspector.get_columns('customers')]:
+                conn.execute(text(f"ALTER TABLE customers ADD COLUMN {col} {ddl}"))
+        for col, ddl in [("pan", "TEXT"), ("credit_days", "INTEGER DEFAULT 0")]:
+            if col not in [c['name'] for c in inspector.get_columns('suppliers')]:
+                conn.execute(text(f"ALTER TABLE suppliers ADD COLUMN {col} {ddl}"))
+        p_cols_ext = [c['name'] for c in inspector.get_columns('products')]
+        for col, ddl in [
+            ("gst_rate", "REAL DEFAULT 18.0"),
+            ("max_stock_limit", "INTEGER DEFAULT 0"),
+            ("reorder_qty", "INTEGER DEFAULT 0"),
+            ("barcode", "TEXT"),
+            ("is_service", "INTEGER DEFAULT 0"),
+            ("sac_code", "TEXT"),
+        ]:
+            if col not in p_cols_ext:
+                conn.execute(text(f"ALTER TABLE products ADD COLUMN {col} {ddl}"))
+        pur_cols_ext = [c['name'] for c in inspector.get_columns('purchase_master')]
+        for col, ddl in [("discount_amount", "REAL DEFAULT 0.0"), ("freight_charges", "REAL DEFAULT 0.0")]:
+            if col not in pur_cols_ext:
+                conn.execute(text(f"ALTER TABLE purchase_master ADD COLUMN {col} {ddl}"))
+        sal_cols_ext = [c['name'] for c in inspector.get_columns('sales_master')]
+        for col, ddl in [("invoice_discount", "REAL DEFAULT 0.0"), ("status", "TEXT DEFAULT 'Active'")]:
+            if col not in sal_cols_ext:
+                conn.execute(text(f"ALTER TABLE sales_master ADD COLUMN {col} {ddl}"))
+        q_cols_ext = [c['name'] for c in inspector.get_columns('quotation_master')]
+        if "discount" not in q_cols_ext:
+            conn.execute(text("ALTER TABLE quotation_master ADD COLUMN discount REAL DEFAULT 0.0"))
+        bt_cols_ext = [c['name'] for c in inspector.get_columns('bank_transactions')]
+        for col, ddl in [("is_reconciled", "INTEGER DEFAULT 0"), ("cleared_date", "DATE"), ("bank_ref", "TEXT")]:
+            if col not in bt_cols_ext:
+                conn.execute(text(f"ALTER TABLE bank_transactions ADD COLUMN {col} {ddl}"))
+
+        # Generic schema sync guard: ensure any newly-added model columns exist on pre-existing SQLite tables
+        inspector = inspect(engine)
+        existing_tbl_set = set(inspector.get_table_names())
+        for tbl_name, tbl in Base.metadata.tables.items():
+            if tbl_name not in existing_tbl_set:
+                continue
+            ex_cols = {c['name'] for c in inspector.get_columns(tbl_name)}
+            for col in tbl.columns:
+                if col.name in ex_cols:
+                    continue
+                t_up = str(col.type).upper()
+                if "BOOL" in t_up:
+                    sql_t = "INTEGER DEFAULT 0"
+                elif "INT" in t_up:
+                    sql_t = "INTEGER"
+                elif "FLOAT" in t_up or "REAL" in t_up or "NUMERIC" in t_up:
+                    sql_t = "REAL DEFAULT 0.0"
+                elif "DATETIME" in t_up:
+                    sql_t = "DATETIME"
+                elif "DATE" in t_up:
+                    sql_t = "DATE"
+                else:
+                    sql_t = "TEXT"
+                conn.execute(text(f"ALTER TABLE {tbl_name} ADD COLUMN {col.name} {sql_t}"))
+
+        inspector = inspect(engine)
+        idx_specs = [
+            ("sales_master", "date", "CREATE INDEX IF NOT EXISTS ix_sales_master_date ON sales_master(date)"),
+            ("sales_master", "customer_id", "CREATE INDEX IF NOT EXISTS ix_sales_master_cust ON sales_master(customer_id)"),
+            ("sales_items", "sales_id", "CREATE INDEX IF NOT EXISTS ix_sales_items_sid ON sales_items(sales_id)"),
+            ("sales_items", "product_id", "CREATE INDEX IF NOT EXISTS ix_sales_items_pid ON sales_items(product_id)"),
+            ("purchase_master", "date", "CREATE INDEX IF NOT EXISTS ix_purchase_master_date ON purchase_master(date)"),
+            ("purchase_master", "supplier_id", "CREATE INDEX IF NOT EXISTS ix_purchase_master_supp ON purchase_master(supplier_id)"),
+            ("purchase_items", "purchase_id", "CREATE INDEX IF NOT EXISTS ix_purchase_items_pid ON purchase_items(purchase_id)"),
+            ("purchase_items", "product_id", "CREATE INDEX IF NOT EXISTS ix_purchase_items_prod ON purchase_items(product_id)"),
+            ("payments", "date", "CREATE INDEX IF NOT EXISTS ix_payments_date ON payments(date)"),
+            ("payments", "sales_id", "CREATE INDEX IF NOT EXISTS ix_payments_sales ON payments(sales_id)"),
+            ("payments", "purchase_id", "CREATE INDEX IF NOT EXISTS ix_payments_pur ON payments(purchase_id)"),
+            ("cash_transactions", "date", "CREATE INDEX IF NOT EXISTS ix_cash_tx_date ON cash_transactions(date)"),
+            ("bank_transactions", "date", "CREATE INDEX IF NOT EXISTS ix_bank_tx_date ON bank_transactions(date)"),
+            ("bank_transactions", "account_id", "CREATE INDEX IF NOT EXISTS ix_bank_tx_acc ON bank_transactions(account_id)"),
+            ("journal_lines", "entry_id", "CREATE INDEX IF NOT EXISTS ix_jlines_entry ON journal_lines(entry_id)"),
+            ("journal_lines", "account_id", "CREATE INDEX IF NOT EXISTS ix_jlines_acc ON journal_lines(account_id)"),
+        ]
+        _col_cache = {}
+        for tbl, col, ddl in idx_specs:
+            if tbl not in _col_cache:
+                _col_cache[tbl] = [c['name'] for c in inspector.get_columns(tbl)] if tbl in inspector.get_table_names() else []
+            if col in _col_cache[tbl]:
+                conn.execute(text(ddl))
 
     session = Session()
     try:

@@ -33,15 +33,11 @@ from licensing import manager
 from licensing import crypto_utils
 from utils.ui_helpers import setup_password_toggle
 
-# Sha256 hashes of vendor credentials:
-# Username: vendor
-# Passwords accepted:
-#   admin@mobileshop2026 (primary)
-#   admin@inventory2026  (compatibility)
+# SHA-256 digests of authorized vendor portal credentials
 VENDOR_USER_HASH = "630ba09448af522154f38ef7685ef1f44b0f3e9430f80829a03ce24f400f3754"
 VENDOR_PASS_HASHES = {
-    "eb81458ed6233107869846cba983748999d33ed7bbaa275d376dd1e87a485d66",  # admin@mobileshop2026
-    "79bb8b115d58e709b5db5bf9a6913eaa8bdb8c77f5f2c3db75b8eba473f7670c",  # admin@inventory2026
+    "eb81458ed6233107869846cba983748999d33ed7bbaa275d376dd1e87a485d66",
+    "79bb8b115d58e709b5db5bf9a6913eaa8bdb8c77f5f2c3db75b8eba473f7670c",
 }
 VENDOR_PASS_HASH = "eb81458ed6233107869846cba983748999d33ed7bbaa275d376dd1e87a485d66"
 

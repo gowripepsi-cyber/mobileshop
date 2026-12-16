@@ -132,11 +132,23 @@ class PurchaseView(QWidget):
         top_grid.setColumnStretch(3, 2)
         top_grid.setColumnStretch(4, 1)
 
-        # 1. Invoice Number (Supplier Invoice / Bill No.)
+        # 1. Invoice Number (Supplier Invoice / Bill No.) + Auto button
         self.invoice_input = QLineEdit()
         self.invoice_input.setPlaceholderText("Enter Supplier Invoice No.")
         self.invoice_input.setStyleSheet(input_style)
-        f_invoice = make_field("Supplier Invoice No. *", self.invoice_input)
+        self.auto_inv_btn = QPushButton("Auto")
+        self.auto_inv_btn.setToolTip("Generate internal purchase reference number")
+        self.auto_inv_btn.setFixedWidth(58)
+        self.auto_inv_btn.setStyleSheet("min-height: 36px; max-height: 36px; padding: 0px 6px; background-color: #e2e8f0; color: #334155; font-size: 11px; font-weight: bold; border-radius: 6px; border: 1px solid #cbd5e1;")
+        self.auto_inv_btn.setCursor(Qt.PointingHandCursor)
+        self.auto_inv_btn.clicked.connect(self._fill_auto_invoice_no)
+        inv_wrap = QWidget()
+        inv_hl = QHBoxLayout(inv_wrap)
+        inv_hl.setContentsMargins(0, 0, 0, 0)
+        inv_hl.setSpacing(4)
+        inv_hl.addWidget(self.invoice_input, 1)
+        inv_hl.addWidget(self.auto_inv_btn)
+        f_invoice = make_field("Supplier Invoice No. *", inv_wrap)
 
         # 2. Invoice Date
         self.date_input = QDateEdit()
@@ -148,6 +160,7 @@ class PurchaseView(QWidget):
         # 3. Supplier (combo + add button)
         self.supplier_combo = AutoClearSearchableComboBox()
         self.supplier_combo.currentTextChanged.connect(self.check_supplier_match)
+        self.supplier_combo.currentIndexChanged.connect(self._auto_detect_supplier_gst_type)
         if self.supplier_combo.lineEdit():
             self.supplier_combo.lineEdit().textChanged.connect(self.check_supplier_match)
 
@@ -205,7 +218,15 @@ class PurchaseView(QWidget):
         gst_cb_wrap = QWidget()
         gst_cb_wrap_l = QHBoxLayout(gst_cb_wrap)
         gst_cb_wrap_l.setContentsMargins(0, 0, 0, 0)
+        gst_cb_wrap_l.setSpacing(6)
         gst_cb_wrap_l.addWidget(self.gst_enabled_checkbox)
+        self.gst_type_combo = QComboBox()
+        self.gst_type_combo.addItems(["CGST+SGST", "IGST"])
+        self.gst_type_combo.setFixedHeight(32)
+        self.gst_type_combo.setMinimumWidth(110)
+        self.gst_type_combo.setStyleSheet(input_style)
+        self.gst_type_combo.currentIndexChanged.connect(self.recalculate_purchase_items)
+        gst_cb_wrap_l.addWidget(self.gst_type_combo)
         gst_top_vl.addWidget(gst_cb_wrap)
 
         # Row 0: Invoice Number, Date, Supplier, Target Godown, Tax Invoice
@@ -423,15 +444,33 @@ class PurchaseView(QWidget):
         f_bank = make_field("Select Bank A/c", self.bank_combo, width=260)
         pay_row.addWidget(f_bank)
 
-        # 3. Paid Amount (₹)
+        # 3. Paid Amount (₹), Discount, Freight
         self.paid_input = QDoubleSpinBox()
         self.paid_input.setRange(0, 9999999)
         self.paid_input.setValue(0.0)
         self.paid_input.setDecimals(2)
         self.paid_input.setStyleSheet(input_style)
         self.paid_input.valueChanged.connect(self.update_summary)
-        f_paid = make_field("Paid Amount (₹)", self.paid_input, width=170)
+        f_paid = make_field("Paid Amount (₹)", self.paid_input, width=140)
         pay_row.addWidget(f_paid)
+
+        self.discount_input = QDoubleSpinBox()
+        self.discount_input.setRange(0, 9999999)
+        self.discount_input.setValue(0.0)
+        self.discount_input.setDecimals(2)
+        self.discount_input.setStyleSheet(input_style)
+        self.discount_input.valueChanged.connect(self.update_summary)
+        f_disc = make_field("Discount (₹)", self.discount_input, width=120)
+        pay_row.addWidget(f_disc)
+
+        self.freight_input = QDoubleSpinBox()
+        self.freight_input.setRange(0, 9999999)
+        self.freight_input.setValue(0.0)
+        self.freight_input.setDecimals(2)
+        self.freight_input.setStyleSheet(input_style)
+        self.freight_input.valueChanged.connect(self.update_summary)
+        f_freight = make_field("Freight / Other (₹)", self.freight_input, width=130)
+        pay_row.addWidget(f_freight)
 
         self.auto_round_off_check = QCheckBox("Auto Round Off")
         self.auto_round_off_check.setChecked(False)
@@ -1006,18 +1045,22 @@ class PurchaseView(QWidget):
 
     def apply_gst_visibility(self):
         globally_enabled = getattr(self, 'gst_globally_enabled', False)
-        
-        self.gst_enabled_label.setVisible(globally_enabled)
-        self.gst_enabled_checkbox.setVisible(globally_enabled)
+        is_editing_gst = bool(getattr(self, 'editing_purchase_id', None) and self.gst_enabled_checkbox.isChecked())
+        show_gst_controls = globally_enabled or is_editing_gst
+
+        self.gst_enabled_label.setVisible(show_gst_controls)
+        self.gst_enabled_checkbox.setVisible(show_gst_controls)
         if hasattr(self, 'gst_top_container'):
-            self.gst_top_container.setVisible(globally_enabled)
-        
-        gst_active = globally_enabled and self.gst_enabled_checkbox.isChecked()
-        
+            self.gst_top_container.setVisible(show_gst_controls)
+
+        gst_active = show_gst_controls and self.gst_enabled_checkbox.isChecked()
+
+        if hasattr(self, 'gst_type_combo'):
+            self.gst_type_combo.setVisible(gst_active)
         self.gst_rate_combo.setVisible(gst_active)
         if hasattr(self, 'gst_item_container'):
             self.gst_item_container.setVisible(gst_active)
-        
+
         self.setup_table_columns(gst_active)
 
     def setup_table_columns(self, gst_active):
@@ -1058,30 +1101,67 @@ class PurchaseView(QWidget):
             header.setSectionResizeMode(7, QHeaderView.Fixed)
             self.table.setColumnWidth(7, 95)   # Action
 
+    def _fill_auto_invoice_no(self):
+        from database import generate_next_purchase_invoice_number
+        session = Session()
+        try:
+            self.invoice_input.setText(generate_next_purchase_invoice_number(session))
+        finally:
+            session.close()
+
+    def _auto_detect_supplier_gst_type(self):
+        supp_id = self.supplier_combo.currentData() if hasattr(self, 'supplier_combo') else None
+        if not supp_id or not hasattr(self, 'gst_type_combo'):
+            return
+        session = Session()
+        try:
+            supp = session.query(Supplier).get(supp_id)
+            s_code = session.query(Setting).filter_by(key='shop_state_code').first()
+            s_gst = session.query(Setting).filter_by(key='shop_gst').first()
+            shop_state = (s_code.value.strip() if s_code and s_code.value else "") or (
+                s_gst.value.strip()[:2] if s_gst and s_gst.value and len(s_gst.value.strip()) >= 2 else ""
+            )
+            supp_gst = (supp.gst_number or "").strip() if supp else ""
+            if shop_state and len(supp_gst) >= 2 and supp_gst[:2].isdigit():
+                self.gst_type_combo.setCurrentText("CGST+SGST" if supp_gst[:2] == shop_state else "IGST")
+        except Exception:
+            pass
+        finally:
+            session.close()
+
     def _get_tax_mode(self):
         if hasattr(self, "tax_mode_combo"):
             return self.tax_mode_combo.currentData() or "exclusive"
         return "exclusive"
 
+    def _get_gst_type(self):
+        if hasattr(self, "gst_type_combo"):
+            return self.gst_type_combo.currentText() or "CGST+SGST"
+        return "CGST+SGST"
+
     def _recalc_line_fields(self, item, gst_active):
         from utils.formatters import calculate_gst_line
         tax_mode = self._get_tax_mode()
+        gst_type = self._get_gst_type()
         g_rate = float(item.get("gst_rate", 0.0) or 0.0) if gst_active else 0.0
         calc = calculate_gst_line(
             rate=item.get("rate", 0.0),
             qty=item.get("qty", 0.0),
             gst_rate=g_rate,
-            gst_type="CGST+SGST",
+            gst_type=gst_type,
             gst_enabled=gst_active,
             tax_mode=tax_mode,
         )
-        item["taxable_value"] = calc["taxable_amount"]
-        item["tax_amount"] = calc["total_gst"]
+        item["taxable_value"] = calc["taxable_value"]
+        item["tax_amount"] = calc["tax_amount"]
+        item["cgst_amount"] = calc["cgst_amount"]
+        item["sgst_amount"] = calc["sgst_amount"]
+        item["igst_amount"] = calc["igst_amount"]
         item["line_total"] = calc["gross_amount"]
         return item
 
     def recalculate_purchase_items(self):
-        gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
+        gst_active = (getattr(self, 'gst_globally_enabled', False) or bool(getattr(self, 'editing_purchase_id', None))) and self.gst_enabled_checkbox.isChecked()
         for item in self.bill_items:
             self._recalc_line_fields(item, gst_active)
         self.update_table()
@@ -1248,7 +1328,8 @@ class PurchaseView(QWidget):
 
     def _compute_purchase_totals(self):
         from utils.formatters import round_invoice_total
-        gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
+        gst_active = (getattr(self, 'gst_globally_enabled', False) or bool(getattr(self, 'editing_purchase_id', None))) and self.gst_enabled_checkbox.isChecked()
+        gst_type = self._get_gst_type()
         taxable_amount = 0.0
         total_gst = 0.0
         gross_sum = 0.0
@@ -1258,20 +1339,29 @@ class PurchaseView(QWidget):
             total_gst += item.get("tax_amount", 0.0)
             gross_sum += item.get("line_total", item.get("taxable_value", 0.0))
 
+        disc = self.discount_input.value() if hasattr(self, 'discount_input') else 0.0
+        freight = self.freight_input.value() if hasattr(self, 'freight_input') else 0.0
         taxable_amount = round(taxable_amount, 2)
         total_gst = round(total_gst, 2)
-        total_cgst = round(total_gst / 2.0, 2) if gst_active else 0.0
-        total_sgst = round(total_gst - total_cgst, 2) if gst_active else 0.0
+        if gst_active and gst_type == "CGST+SGST":
+            total_cgst = round(total_gst / 2.0, 2)
+            total_sgst = round(total_gst - total_cgst, 2)
+        else:
+            total_cgst = 0.0
+            total_sgst = 0.0
         apply_ro = hasattr(self, "auto_round_off_check") and self.auto_round_off_check.isChecked()
-        total, round_off = round_invoice_total(gross_sum, apply_round_off=apply_ro)
+        net_raw = max(0.0, gross_sum - disc + freight)
+        round_off, total = round_invoice_total(net_raw, apply_round_off=apply_ro)
         return gst_active, taxable_amount, total_cgst, total_sgst, total_gst, round_off, total
 
     def update_summary(self):
-        gst_active, taxable_sum, _, _, tax_sum, round_off, total = self._compute_purchase_totals()
+        gst_active, taxable_sum, total_cgst, total_sgst, tax_sum, round_off, total = self._compute_purchase_totals()
+        gst_type = self._get_gst_type()
 
         if gst_active:
+            tax_lbl = f"CGST+SGST: ₹{format_inr(tax_sum)}" if gst_type == "CGST+SGST" else f"IGST: ₹{format_inr(tax_sum)}"
             ro_txt = f" | Round Off: {round_off:+.2f}" if abs(round_off) >= 0.005 else ""
-            self.total_lbl.setText(f"Taxable: ₹{format_inr(taxable_sum)} | GST: ₹{format_inr(tax_sum)}{ro_txt} | Total: ₹{format_inr(total)}")
+            self.total_lbl.setText(f"Taxable: ₹{format_inr(taxable_sum)} | {tax_lbl}{ro_txt} | Total: ₹{format_inr(total)}")
         else:
             ro_txt = f" (Round Off: {round_off:+.2f})" if abs(round_off) >= 0.005 else ""
             self.total_lbl.setText(f"Total Amount: ₹{format_inr(total)}{ro_txt}")
@@ -1293,11 +1383,13 @@ class PurchaseView(QWidget):
             QMessageBox.warning(self, "Validation Error", "Please add at least one item to the bill.")
             return
 
-        # Determine if GST is active for this invoice (defaults to Local CGST+SGST)
+        # Determine if GST is active for this invoice
         gst_active, taxable_amount, total_cgst, total_sgst, total_gst, round_off, total = self._compute_purchase_totals()
         tax_mode = self._get_tax_mode()
-        gst_type = "CGST+SGST"
-        total_igst = 0.0
+        gst_type = self._get_gst_type()
+        total_igst = total_gst if (gst_active and gst_type == "IGST") else 0.0
+        disc_amt = self.discount_input.value() if hasattr(self, 'discount_input') else 0.0
+        freight_amt = self.freight_input.value() if hasattr(self, 'freight_input') else 0.0
 
         paid = self.paid_input.value()
         if paid > total + 0.001:
@@ -1318,11 +1410,13 @@ class PurchaseView(QWidget):
 
         pay_mode = self.pay_mode_combo.currentText()
         bank_id = self.bank_combo.currentData() if pay_mode == "Bank" else None
+        if pay_mode == "Bank" and paid > 0 and not bank_id:
+            QMessageBox.warning(self, "Select Bank", "Please select a Bank Account for Bank payment.")
+            return
 
         session = Session()
         try:
             if not supp_id:
-                # Find or create default supplier "Mr/Mss supplier"
                 default_supp = session.query(Supplier).filter_by(name="Mr/Mss supplier").first()
                 if not default_supp:
                     default_supp = Supplier(name="Mr/Mss supplier", mobile="N/A", address="N/A")
@@ -1333,17 +1427,34 @@ class PurchaseView(QWidget):
             target_godown_id = self.godown_combo.currentData()
 
             if self.editing_purchase_id:
-                # 1. Fetch existing purchase
                 purchase = session.query(PurchaseMaster).get(self.editing_purchase_id)
                 if not purchase:
                     QMessageBox.warning(self, "Error", "Purchase bill to update was not found.")
                     session.close()
                     return
 
-                # Check if modifying stock would cause negative stock
+                from models import PurchaseReturnMaster, Payment
+                linked_ret = session.query(PurchaseReturnMaster).filter_by(purchase_id=purchase.id).first()
+                if linked_ret:
+                    QMessageBox.warning(self, "Cannot Edit", f"Cannot edit bill {purchase.invoice_number} because Purchase Return {linked_ret.return_number} is linked to it.")
+                    session.close()
+                    return
+
+                installment_paid = sum(float(p.amount or 0.0) for p in session.query(Payment).filter_by(purchase_id=purchase.id).all())
+                if paid + installment_paid > total + 0.001:
+                    QMessageBox.warning(
+                        self, "Invalid Payment",
+                        f"Paid (₹{format_inr(paid)}) + existing installments (₹{format_inr(installment_paid)}) exceed updated bill total (₹{format_inr(total)})!"
+                    )
+                    session.close()
+                    return
+                balance = max(0.0, round(total - paid - installment_paid, 2))
+
                 net_qty_by_prod = {}
+                old_by_prod = {}
                 for item in purchase.items:
                     old_base = item.base_qty if item.base_qty is not None else item.qty
+                    old_by_prod[item.product_id] = old_by_prod.get(item.product_id, 0) + old_base
                     net_qty_by_prod[item.product_id] = net_qty_by_prod.get(item.product_id, 0) - old_base
                 for item in self.bill_items:
                     new_base = item.get("base_qty")
@@ -1353,18 +1464,27 @@ class PurchaseView(QWidget):
                     net_qty_by_prod[item["product_id"]] = net_qty_by_prod.get(item["product_id"], 0) + new_base
 
                 for prod_id, net_diff in net_qty_by_prod.items():
-                    if net_diff < 0:
-                        prod = session.query(Product).get(prod_id)
-                        if prod and (prod.stock_qty + net_diff) < 0:
+                    prod = session.query(Product).get(prod_id)
+                    if net_diff < 0 and prod and (prod.stock_qty + net_diff) < 0:
+                        QMessageBox.warning(
+                            self, "Insufficient Stock",
+                            f"Cannot update purchase bill: reducing quantity of '{prod.name}' by {-net_diff} "
+                            f"would result in negative stock. Current stock is {prod.stock_qty} (some items have already been sold or used)."
+                        )
+                        session.close()
+                        return
+                    if purchase.godown_id:
+                        from utils.godown_utils import get_godown_stock
+                        old_g_qty = get_godown_stock(session, purchase.godown_id, prod_id)
+                        add_back_same = net_qty_by_prod[prod_id] if target_godown_id == purchase.godown_id else -old_by_prod.get(prod_id, 0)
+                        if (old_g_qty + add_back_same) < -0.0001:
                             QMessageBox.warning(
-                                self, "Insufficient Stock",
-                                f"Cannot update purchase bill: reducing quantity of '{prod.name}' by {-net_diff} "
-                                f"would result in negative stock. Current stock is {prod.stock_qty} (some items have already been sold or used)."
+                                self, "Godown Stock Used",
+                                f"Cannot modify godown stock for '{prod.name if prod else prod_id}': items have already been sold/transferred out of that godown."
                             )
                             session.close()
                             return
 
-                # 2. Revert Old Stock (subtracting stock received)
                 for item in purchase.items:
                     prod = session.query(Product).get(item.product_id)
                     if prod:
@@ -1373,12 +1493,10 @@ class PurchaseView(QWidget):
                         if purchase.godown_id:
                             adjust_godown_stock(session, purchase.godown_id, item.product_id, -old_base)
 
-                # 3. Revert Old Supplier Outstanding Balance
                 old_supplier = session.query(Supplier).get(purchase.supplier_id)
                 if old_supplier:
                     old_supplier.outstanding_balance -= purchase.balance_payable
 
-                # 4. Revert Old Ledger Payments
                 cash_txs = session.query(CashTransaction).filter_by(source_type='purchase', source_id=purchase.id).all()
                 for tx in cash_txs:
                     session.delete(tx)
@@ -1390,19 +1508,21 @@ class PurchaseView(QWidget):
                         bank.balance += tx.amount
                     session.delete(tx)
 
-                # 5. Clear old purchase items (they will be recreated)
                 purchase.items.clear()
 
-                # If bank transaction, check bank balance
                 if pay_mode == "Bank" and paid > 0:
                     bank = session.query(BankAccount).get(bank_id)
+                    if not bank:
+                        QMessageBox.warning(self, "Error", "Selected bank account was not found.")
+                        session.rollback()
+                        session.close()
+                        return
                     if bank.balance < paid:
                         QMessageBox.warning(self, "Insufficient Funds", f"Insufficient balance in bank account {bank.bank_name}. Current: ₹{bank.balance:.2f}")
                         session.rollback()
                         session.close()
                         return
 
-                # 6. Update PurchaseMaster Details
                 purchase.date = bill_date
                 purchase.supplier_id = supp_id
                 purchase.godown_id = target_godown_id
@@ -1410,35 +1530,38 @@ class PurchaseView(QWidget):
                 purchase.paid_amount = paid
                 purchase.balance_payable = balance
                 purchase.gst_enabled = gst_active
-                purchase.gst_type = "CGST+SGST"
+                purchase.gst_type = gst_type
                 purchase.tax_mode = tax_mode
                 purchase.round_off = round_off
                 purchase.taxable_amount = taxable_amount
                 purchase.total_cgst = total_cgst
                 purchase.total_sgst = total_sgst
-                purchase.total_igst = 0.0
+                purchase.total_igst = total_igst
                 purchase.total_gst = total_gst
+                purchase.discount_amount = disc_amt
+                purchase.freight_charges = freight_amt
 
                 from models import ProductSerial
                 session.query(ProductSerial).filter_by(purchase_id=purchase.id, status="InStock").delete()
 
             else:
-                # Check duplicate invoice number
                 existing = session.query(PurchaseMaster).filter_by(invoice_number=invoice_no).first()
                 if existing:
                     QMessageBox.warning(self, "Duplicate Invoice", f"Invoice number {invoice_no} already exists.")
                     session.close()
                     return
 
-                # If bank transaction, check bank balance
                 if pay_mode == "Bank" and paid > 0:
                     bank = session.query(BankAccount).get(bank_id)
+                    if not bank:
+                        QMessageBox.warning(self, "Error", "Selected bank account was not found.")
+                        session.close()
+                        return
                     if bank.balance < paid:
                         QMessageBox.warning(self, "Insufficient Funds", f"Insufficient balance in bank account {bank.bank_name}. Current: ₹{bank.balance:.2f}")
                         session.close()
                         return
 
-                # Save Purchase Master
                 purchase = PurchaseMaster(
                     invoice_number=invoice_no,
                     date=bill_date,
@@ -1448,32 +1571,30 @@ class PurchaseView(QWidget):
                     paid_amount=paid,
                     balance_payable=balance,
                     gst_enabled=gst_active,
-                    gst_type="CGST+SGST",
+                    gst_type=gst_type,
                     tax_mode=tax_mode,
                     round_off=round_off,
                     taxable_amount=taxable_amount,
                     total_cgst=total_cgst,
                     total_sgst=total_sgst,
-                    total_igst=0.0,
-                    total_gst=total_gst
+                    total_igst=total_igst,
+                    total_gst=total_gst,
+                    discount_amount=disc_amt,
+                    freight_charges=freight_amt,
                 )
                 session.add(purchase)
-                session.flush() # Get purchase ID safely within the transaction
+                session.flush()
 
-            # Save Purchase Items & update stocks
-            from models import ProductSerial
+            from models import ProductSerial, ProductBatch
             for item in self.bill_items:
                 self._recalc_line_fields(item, gst_active)
                 g_rate = item.get("gst_rate", 0.0) if gst_active else 0.0
                 taxable_val = item.get("taxable_value", 0.0)
                 tax_amt = item.get("tax_amount", 0.0)
-                
-                cgst_amt = 0.0
-                sgst_amt = 0.0
-                igst_amt = 0.0
-                if gst_active:
-                    cgst_amt = round(tax_amt / 2.0, 2)
-                    sgst_amt = round(tax_amt - cgst_amt, 2)
+
+                cgst_amt = item.get("cgst_amount", 0.0) if gst_active else 0.0
+                sgst_amt = item.get("sgst_amount", 0.0) if gst_active else 0.0
+                igst_amt = item.get("igst_amount", 0.0) if gst_active else 0.0
 
                 prod = session.query(Product).get(item["product_id"])
                 item_base_qty = item.get("base_qty")
@@ -1496,10 +1617,21 @@ class PurchaseView(QWidget):
                 )
                 session.add(p_item)
 
+                if item.get("batch_no"):
+                    session.add(ProductBatch(
+                        product_id=item["product_id"],
+                        batch_no=str(item["batch_no"]).strip(),
+                        expiry_date=item.get("expiry_date"),
+                        qty_available=float(item_base_qty or 0.0),
+                        cost_price=float(item.get("rate") or 0.0),
+                        selling_price=float(item.get("selling_price") or 0.0),
+                        godown_id=target_godown_id,
+                    ))
+
                 exp_ser = (item.get("explicit_serial") or "").strip()
                 if exp_ser:
                     for raw_sn in [s.strip() for s in exp_ser.replace(";", ",").split(",") if s.strip()]:
-                        existing_ps = session.query(ProductSerial).filter_by(serial_no=raw_sn).first()
+                        existing_ps = session.query(ProductSerial).filter_by(product_id=item["product_id"], serial_no=raw_sn).first()
                         if not existing_ps:
                             session.add(ProductSerial(
                                 product_id=item["product_id"],
@@ -1509,12 +1641,10 @@ class PurchaseView(QWidget):
                                 status="InStock",
                             ))
 
-                # Update product stock and rate
                 if prod:
                     prod.stock_qty += item_base_qty
                     if target_godown_id:
                         adjust_godown_stock(session, target_godown_id, prod.id, +item_base_qty)
-                    # Optionally update purchase price to the latest price
                     prod.purchase_price = item["rate"]
                     if item.get("selling_price", 0.0) > 0:
                         prod.selling_price = item["selling_price"]
@@ -1523,11 +1653,9 @@ class PurchaseView(QWidget):
                     if item.get("model"):
                         prod.model = item["model"]
 
-            # Update Supplier Outstanding Balance
             supplier = session.query(Supplier).get(supp_id)
             supplier.outstanding_balance += balance
 
-            # Ledger Book logging
             if paid > 0:
                 desc = f"Payment for purchase invoice {invoice_no}"
                 if pay_mode == "Cash":
@@ -1551,9 +1679,9 @@ class PurchaseView(QWidget):
                         description=desc
                     )
                     session.add(tx_bank)
-                    # Deduct from bank account balance
                     bank = session.query(BankAccount).get(bank_id)
-                    bank.balance -= paid
+                    if bank:
+                        bank.balance -= paid
 
             from database import record_audit_log
             from utils.accounting import post_purchase_voucher
@@ -1569,7 +1697,6 @@ class PurchaseView(QWidget):
             session.commit()
             QMessageBox.information(self, "Success", "Purchase entry saved and stock updated successfully.")
             
-            # Reset page
             self.editing_purchase_id = None
             self.save_btn.setText("Save Purchase Bill")
             self.save_btn.setProperty("class", "btn-success")
@@ -1591,6 +1718,10 @@ class PurchaseView(QWidget):
             self.pay_mode_combo.setCurrentText("Cash")
             self.toggle_bank_account("Cash")
             self.paid_input.setValue(0.0)
+            if hasattr(self, 'discount_input'):
+                self.discount_input.setValue(0.0)
+            if hasattr(self, 'freight_input'):
+                self.freight_input.setValue(0.0)
             self.qty_input.setValue(1)
             self.rate_input.setValue(0.0)
             if hasattr(self, 'selling_price_input'):
@@ -1845,6 +1976,12 @@ class PurchaseView(QWidget):
                     self.tax_mode_combo.setCurrentIndex(tm_idx)
             if hasattr(self, 'auto_round_off_check'):
                 self.auto_round_off_check.setChecked(abs(float(getattr(purchase, 'round_off', 0.0) or 0.0)) >= 0.005)
+            if hasattr(self, 'gst_type_combo'):
+                self.gst_type_combo.setCurrentText(getattr(purchase, 'gst_type', 'CGST+SGST') or 'CGST+SGST')
+            if hasattr(self, 'discount_input'):
+                self.discount_input.setValue(float(getattr(purchase, 'discount_amount', 0.0) or 0.0))
+            if hasattr(self, 'freight_input'):
+                self.freight_input.setValue(float(getattr(purchase, 'freight_charges', 0.0) or 0.0))
             is_gst = getattr(purchase, 'gst_enabled', False) or False
             self.gst_enabled_checkbox.setChecked(is_gst)
             
@@ -1901,6 +2038,13 @@ class PurchaseView(QWidget):
                 session.close()
                 return
 
+            from models import PurchaseReturnMaster
+            linked_ret = session.query(PurchaseReturnMaster).filter_by(purchase_id=purchase.id).first()
+            if linked_ret:
+                QMessageBox.warning(self, "Cannot Delete", f"Cannot delete purchase bill because Purchase Return '{linked_ret.return_number}' references it.")
+                session.close()
+                return
+
             # Check if reverting any item would cause negative stock
             required_revert = {}
             for item in purchase.items:
@@ -1918,6 +2062,16 @@ class PurchaseView(QWidget):
                     )
                     session.close()
                     return
+                if purchase.godown_id:
+                    from utils.godown_utils import get_godown_stock
+                    g_qty = get_godown_stock(session, purchase.godown_id, prod_id)
+                    if g_qty < req_qty - 0.0001:
+                        QMessageBox.warning(
+                            self, "Cannot Delete Purchase Bill",
+                            f"Cannot delete bill: '{prod.name if prod else prod_id}' only has {g_qty} left in that godown (added {req_qty})."
+                        )
+                        session.close()
+                        return
                 
             # Revert inventory stock (deduct stock since we received it in purchase)
             for item in purchase.items:
@@ -1960,6 +2114,7 @@ class PurchaseView(QWidget):
                     if bank:
                         bank.balance += tx.amount
                     session.delete(tx)
+                delete_journal_voucher(session, "payment", p_rec.id)
                 session.delete(p_rec)
                 
             # Delete PurchaseMaster (which cascades to delete PurchaseItems)
@@ -2004,6 +2159,10 @@ class PurchaseView(QWidget):
         self.pay_mode_combo.setCurrentText("Cash")
         self.toggle_bank_account("Cash")
         self.paid_input.setValue(0.0)
+        if hasattr(self, 'discount_input'):
+            self.discount_input.setValue(0.0)
+        if hasattr(self, 'freight_input'):
+            self.freight_input.setValue(0.0)
         self.qty_input.setValue(1)
         self.rate_input.setValue(0.0)
         if hasattr(self, 'selling_price_input'):
@@ -2024,27 +2183,35 @@ class PurchaseView(QWidget):
                 self.supplier_combo.setCurrentIndex(idx)
         gst_active = getattr(self, 'gst_globally_enabled', False) and self.gst_enabled_checkbox.isChecked()
         self.bill_items = []
-        for it in po_data.get("items", []):
-            p_cache = self.products_cache.get(it.get("product_id"))
-            entry = {
-                "product_id": it.get("product_id"),
-                "product_code": p_cache.product_code if p_cache else "-",
-                "explicit_serial": "",
-                "name": it.get("name") or (p_cache.name if p_cache else "Item"),
-                "category": p_cache.category if p_cache else "-",
-                "brand": p_cache.brand if p_cache else "",
-                "model": p_cache.model if p_cache else "",
-                "qty": float(it.get("qty", 1.0) or 1.0),
-                "base_qty": float(it.get("qty", 1.0) or 1.0),
-                "unit": it.get("unit", "Pcs"),
-                "rate": float(it.get("rate", 0.0) or 0.0),
-                "gst_rate": float(getattr(p_cache, 'gst_rate', 18.0) or 18.0) if gst_active else 0.0,
-                "tax_amount": 0.0,
-                "taxable_value": 0.0,
-                "line_total": 0.0,
-                "selling_price": float(p_cache.selling_price if p_cache else 0.0),
-            }
-            self._recalc_line_fields(entry, gst_active)
-            self.bill_items.append(entry)
+        sess_u = Session()
+        try:
+            for it in po_data.get("items", []):
+                pid = it.get("product_id")
+                p_cache = sess_u.query(Product).get(pid) if pid else self.products_cache.get(pid)
+                qty_val = float(it.get("qty", 1.0) or 1.0)
+                unit_val = it.get("unit") or (p_cache.unit if p_cache else "Pcs")
+                b_qty = calculate_base_qty(p_cache, qty_val, unit_val, sess_u) if p_cache else qty_val
+                entry = {
+                    "product_id": pid,
+                    "product_code": p_cache.product_code if p_cache else "-",
+                    "explicit_serial": "",
+                    "name": it.get("name") or (p_cache.name if p_cache else "Item"),
+                    "category": p_cache.category if p_cache else "-",
+                    "brand": p_cache.brand if p_cache else "",
+                    "model": p_cache.model if p_cache else "",
+                    "qty": qty_val,
+                    "base_qty": b_qty,
+                    "unit": unit_val,
+                    "rate": float(it.get("rate", 0.0) or 0.0),
+                    "gst_rate": float(getattr(p_cache, 'gst_rate', 18.0) or 18.0) if gst_active else 0.0,
+                    "tax_amount": 0.0,
+                    "taxable_value": 0.0,
+                    "line_total": 0.0,
+                    "selling_price": float(p_cache.selling_price if p_cache else 0.0),
+                }
+                self._recalc_line_fields(entry, gst_active)
+                self.bill_items.append(entry)
+        finally:
+            sess_u.close()
         self.apply_gst_visibility()
         self.update_table()

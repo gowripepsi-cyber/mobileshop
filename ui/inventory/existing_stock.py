@@ -745,6 +745,13 @@ class ExistingStockView(QWidget):
 
         session = Session()
         try:
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import post_existing_stock_voucher
+            ok_p, msg_p = validate_period_open(datetime.date.today(), session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                return
+
             # Generate Entry Number STK-1001, etc.
             last_entry = session.query(ExistingStockMaster).order_by(ExistingStockMaster.id.desc()).first()
             if last_entry and last_entry.entry_number and last_entry.entry_number.startswith("STK-"):
@@ -795,6 +802,9 @@ class ExistingStockView(QWidget):
                         prod.purchase_price = item["rate"]
                     if item["selling_price"] > 0:
                         prod.selling_price = item["selling_price"]
+
+            post_existing_stock_voucher(session, master)
+            record_audit_log(session, "UPLOAD_EXISTING_STOCK", "ExistingStockMaster", entity_id=master.id, summary=f"Uploaded {entry_no}: Items={total_items}, Val=₹{total_val:.2f}")
 
             session.commit()
             QMessageBox.information(
@@ -963,7 +973,14 @@ class ExistingStockView(QWidget):
                 QMessageBox.warning(self, "Error", "Stock entry record not found.")
                 return
 
-            # Check if reverting any item would cause negative stock
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(master.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                return
+
+            # Check if reverting any item would cause negative stock (global & godown)
             required_revert = {}
             for itm in master.items:
                 b_qty = itm.base_qty if itm.base_qty is not None else itm.qty
@@ -980,6 +997,16 @@ class ExistingStockView(QWidget):
                     )
                     session.close()
                     return
+                if master.godown_id:
+                    from utils.godown_utils import get_godown_stock
+                    g_qty = get_godown_stock(session, master.godown_id, prod_id)
+                    if g_qty < req_qty - 0.0001:
+                        QMessageBox.warning(
+                            self, "Cannot Revert Stock Entry",
+                            f"Cannot revert: godown only has {g_qty} left for '{prod.name if prod else prod_id}' (needs {req_qty})."
+                        )
+                        session.close()
+                        return
 
             # Revert stock quantities
             for itm in master.items:
@@ -990,7 +1017,11 @@ class ExistingStockView(QWidget):
                     if master.godown_id:
                         adjust_godown_stock(session, master.godown_id, itm.product_id, -b_qty)
 
+            m_id = master.id
+            m_no = master.entry_number
+            delete_journal_voucher(session, "existing_stock", m_id)
             session.delete(master)
+            record_audit_log(session, "REVERT_EXISTING_STOCK", "ExistingStockMaster", entity_id=m_id, summary=f"Reverted Existing Stock {m_no}")
             session.commit()
             QMessageBox.information(self, "Reverted", "Stock entry batch reverted successfully.")
             self.refresh_products_cache()

@@ -14,6 +14,8 @@ from database import Session, generate_next_quotation_number, get_company_invoic
 from models import QuotationMaster, QuotationItem, Customer, Product, Unit, Setting
 from utils.formatters import format_inr, calculate_gst_line
 from utils.pdf_generator import generate_quotation_pdf
+from utils.permissions import has_permission
+from ui.sales.sales_orders import SalesOrdersView
 
 
 class QuotationsView(QWidget):
@@ -31,19 +33,35 @@ class QuotationsView(QWidget):
         layout.setContentsMargins(15, 15, 15, 15)
         layout.setSpacing(10)
 
-        hdr = QLabel("Quotations, Proforma Invoices & Delivery Challans")
+        hdr = QLabel("Quotations, Proforma Invoices, Delivery Challans & Sales Orders")
         hdr.setStyleSheet("font-size: 18px; font-weight: bold; color: #0f172a;")
         layout.addWidget(hdr)
 
         self.tabs = QTabWidget()
         self.create_tab = QWidget()
         self.history_tab = QWidget()
+        self.sales_orders_tab = SalesOrdersView(self)
         self.setup_create_tab()
         self.setup_history_tab()
         self.tabs.addTab(self.create_tab, "New Quotation / Challan")
         self.tabs.addTab(self.history_tab, "Quotations & Challans History")
-        self.tabs.currentChanged.connect(lambda idx: self.load_history() if idx == 1 else None)
+        self.tabs.addTab(self.sales_orders_tab, "Sales Orders")
+        self.tabs.currentChanged.connect(self._on_q_tab_changed)
         layout.addWidget(self.tabs, 1)
+
+    def _on_q_tab_changed(self, idx):
+        if idx == 1:
+            self.load_history()
+        elif idx == 2 and hasattr(self, "sales_orders_tab"):
+            self.sales_orders_tab.refresh_data()
+
+    def _check_perm(self, action):
+        mw = self.window()
+        udata = getattr(mw, "user_data", None)
+        if udata and not has_permission(udata, "quotations", action):
+            QMessageBox.warning(self, "Access Denied", f"You do not have permission to {action} Quotations/Challans.")
+            return False
+        return True
 
     def setup_create_tab(self):
         layout = QVBoxLayout(self.create_tab)
@@ -152,11 +170,11 @@ class QuotationsView(QWidget):
         clear_btn = QPushButton("Clear")
         clear_btn.setProperty("class", "btn-secondary")
         clear_btn.clicked.connect(self.clear_form)
-        save_btn = QPushButton("Save && Print PDF")
-        save_btn.setProperty("class", "btn-success")
-        save_btn.clicked.connect(self.save_quotation)
+        self.save_btn = QPushButton("Save && Print PDF")
+        self.save_btn.setProperty("class", "btn-success")
+        self.save_btn.clicked.connect(self.save_quotation)
         bot.addWidget(clear_btn)
-        bot.addWidget(save_btn)
+        bot.addWidget(self.save_btn)
         layout.addLayout(bot)
 
     def setup_history_tab(self):
@@ -264,6 +282,8 @@ class QuotationsView(QWidget):
         self.refresh_data()
 
     def save_quotation(self):
+        if not self._check_perm("add"):
+            return
         doc_no = self.doc_no_input.text().strip()
         cust_id = self.customer_combo.currentData()
         if not doc_no or not self.items_list:
@@ -297,6 +317,7 @@ class QuotationsView(QWidget):
                 customer_id=cust_id,
                 gst_enabled=(gst > 0),
                 tax_mode=self.tax_mode_combo.currentData() or "inclusive",
+                discount=disc,
                 total_amount=total,
                 taxable_amount=taxable,
                 total_cgst=round(gst / 2.0, 2),
@@ -442,6 +463,8 @@ class QuotationsView(QWidget):
             session.close()
 
     def convert_to_sale(self, qid):
+        if not self._check_perm("edit"):
+            return
         session = Session()
         try:
             qm = session.query(QuotationMaster).options(
@@ -475,6 +498,8 @@ class QuotationsView(QWidget):
         self.load_history()
 
     def delete_quotation(self, qid):
+        if not self._check_perm("delete"):
+            return
         session = Session()
         try:
             qm = session.query(QuotationMaster).get(qid)

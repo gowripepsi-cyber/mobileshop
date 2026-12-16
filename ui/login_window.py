@@ -3,7 +3,12 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineE
                              QMessageBox, QCheckBox, QFrame, QGraphicsDropShadowEffect, QComboBox)
 from PySide6.QtCore import Qt, QTimer, QEvent
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
-from database import Session, User, get_hash, Setting, load_companies_registry, switch_company_db, is_login_company_controls_enabled, set_login_company_controls_enabled
+from database import (
+    Session, User, verify_password, upgrade_password_hash_if_legacy,
+    Setting, load_companies_registry, switch_company_db,
+    is_login_company_controls_enabled, set_login_company_controls_enabled,
+    set_current_user, record_audit_log
+)
 from utils.ui_helpers import setup_password_toggle
 
 class LoginWindow(QDialog):
@@ -111,38 +116,12 @@ class LoginWindow(QDialog):
         sub_label.setStyleSheet("font-size: 13px; color: #64748b; margin-bottom: 4px;")
         card_layout.addWidget(sub_label)
 
-        # Company Selector + Create New Company button
-        comp_row = QHBoxLayout()
-        comp_row.setContentsMargins(0, 0, 0, 2)
-        comp_row.setSpacing(6)
-
+        # Company Selector (full width; create/manage companies inside the software)
         self.company_combo = QComboBox()
         self.company_combo.setFixedHeight(38)
         self.company_combo.currentIndexChanged.connect(self.on_company_changed)
-        comp_row.addWidget(self.company_combo, 1)
-
-        self.new_company_btn = QPushButton("+ New Company")
-        self.new_company_btn.setFixedHeight(38)
-        self.new_company_btn.setCursor(Qt.PointingHandCursor)
-        self.new_company_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #f1f5f9;
-                color: #0f172a;
-                font-size: 12px;
-                font-weight: 600;
-                border: 1px solid #cbd5e1;
-                border-radius: 8px;
-                padding: 0px 10px;
-            }
-            QPushButton:hover {
-                background-color: #e2e8f0;
-            }
-        """)
-        self.new_company_btn.clicked.connect(self.handle_create_company)
-        comp_row.addWidget(self.new_company_btn)
-        card_layout.addLayout(comp_row)
+        card_layout.addWidget(self.company_combo)
         self.company_combo.setVisible(is_login_company_controls_enabled())
-        self.new_company_btn.setVisible(is_login_company_controls_enabled())
         self.load_companies()
 
         # Username Input
@@ -232,7 +211,7 @@ class LoginWindow(QDialog):
         # Intercept Enter on remember_cb to advance to login_btn
         self.remember_cb.installEventFilter(self)
 
-        # Toggle company selector + "+ New Company" visibility via F6
+        # Toggle company selector visibility via F6
         self.company_toggle_shortcut = QShortcut(QKeySequence(Qt.Key_F6), self)
         self.company_toggle_shortcut.activated.connect(self.toggle_company_controls)
 
@@ -240,7 +219,6 @@ class LoginWindow(QDialog):
         new_state = not self.company_combo.isVisible()
         set_login_company_controls_enabled(new_state)
         self.company_combo.setVisible(new_state)
-        self.new_company_btn.setVisible(new_state)
         self.setFixedSize(510, 490 if new_state else 445)
         if not new_state and not self.username_input.hasFocus():
             self.username_input.setFocus()
@@ -331,17 +309,6 @@ class LoginWindow(QDialog):
             }}
         """)
 
-    def handle_create_company(self):
-        from ui.company_dialog import CreateCompanyDialog
-        dlg = CreateCompanyDialog(activate_on_create=True, parent=self)
-        if dlg.exec() == QDialog.Accepted and dlg.created_company:
-            self.load_companies()
-            self._apply_login_theme()
-            self.username_input.setText(dlg.admin_user_input.text().strip() or "admin")
-            self.password_input.clear()
-            self.password_input.setFocus()
-            self.error_label.setText("")
-
     def load_remembered_credentials(self):
         session = Session()
         try:
@@ -349,15 +316,15 @@ class LoginWindow(QDialog):
             if rem_setting and rem_setting.value == 'true':
                 self.remember_cb.setChecked(True)
                 user_setting = session.query(Setting).filter_by(key='remembered_username').first()
-                pass_setting = session.query(Setting).filter_by(key='remembered_password').first()
                 if user_setting and user_setting.value:
                     self.username_input.setText(user_setting.value)
+                # Scrub any legacy plaintext password stored by older versions
+                pass_setting = session.query(Setting).filter_by(key='remembered_password').first()
                 if pass_setting and pass_setting.value:
-                    self.password_input.setText(pass_setting.value)
+                    pass_setting.value = ''
+                    session.commit()
 
-                if self.username_input.text() and self.password_input.text():
-                    QTimer.singleShot(0, self.login_btn.setFocus)
-                elif self.username_input.text():
+                if self.username_input.text():
                     QTimer.singleShot(0, self.password_input.setFocus)
         except Exception as e:
             print(f"Error loading remembered credentials: {e}")
@@ -374,17 +341,21 @@ class LoginWindow(QDialog):
 
         session = Session()
         try:
-            hashed_pwd = get_hash(password)
-            user = session.query(User).filter_by(username=username, password_hash=hashed_pwd).first()
-            if user:
+            user = session.query(User).filter_by(username=username).first()
+            if user and verify_password(password, user.password_hash):
                 if not user.is_active:
+                    record_audit_log(session, "LOGIN_BLOCKED", "User", entity_id=user.id, summary=f"Disabled account '{username}' login attempt", username=username, user_id=user.id)
+                    session.commit()
                     self.error_label.setText("Your account has been disabled. Please contact an administrator.")
                     return
 
+                upgrade_password_hash_if_legacy(session, user, password)
                 user.last_login = datetime.datetime.now()
+                set_current_user(user.username, user.id)
 
-                # Save or clear remembered credentials based on checkbox
-                self._save_credentials_setting(session, username, password)
+                # Save or clear remembered username only (never store plaintext password)
+                self._save_credentials_setting(session, username)
+                record_audit_log(session, "LOGIN", "User", entity_id=user.id, summary=f"User '{user.username}' signed in", username=user.username, user_id=user.id)
 
                 session.commit()
 
@@ -397,13 +368,15 @@ class LoginWindow(QDialog):
                 }
                 self.accept()
             else:
+                record_audit_log(session, "LOGIN_FAILED", "User", summary=f"Failed login attempt for username '{username}'", username=username or "anonymous")
+                session.commit()
                 self.error_label.setText("Invalid username or password.")
         except Exception as e:
             QMessageBox.critical(self, "Database Error", f"An error occurred: {e}")
         finally:
             session.close()
 
-    def _save_credentials_setting(self, session, username, password):
+    def _save_credentials_setting(self, session, username):
         def set_val(k, v):
             s = session.query(Setting).filter_by(key=k).first()
             if not s:
@@ -415,7 +388,7 @@ class LoginWindow(QDialog):
         if self.remember_cb.isChecked():
             set_val('remember_credentials', 'true')
             set_val('remembered_username', username)
-            set_val('remembered_password', password)
+            set_val('remembered_password', '')
         else:
             set_val('remember_credentials', 'false')
             set_val('remembered_username', '')

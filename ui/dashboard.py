@@ -3,11 +3,14 @@ from PySide6.QtWidgets import (QWidget, QGridLayout, QVBoxLayout, QHBoxLayout, Q
                              QTableWidget, QTableWidgetItem, QHeaderView, QFrame, QLineEdit, QPushButton,
                              QDialog, QFormLayout, QMessageBox)
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from sqlalchemy import func
 from utils.formatters import format_inr
-from database import Session
-from models import Product, Customer, Supplier, BankAccount, SalesMaster, ServiceJob, CashTransaction, PurchaseMaster, Payment
+from database import Session, get_company_statements_dir
+from models import Product, Customer, Supplier, BankAccount, SalesMaster, SalesReturnMaster, ServiceJob, CashTransaction, PurchaseMaster, Payment
 from utils.unit_converter import format_product_stock
+from utils.permissions import has_permission
+from utils.accounting import compute_profit_and_loss
 
 class ClickableCard(QFrame):
     def __init__(self, title, border_color, parent_view, parent=None):
@@ -46,11 +49,11 @@ class DashboardView(QWidget):
         self.default_content = QWidget()
         default_layout = QVBoxLayout(self.default_content)
         default_layout.setContentsMargins(0, 0, 0, 0)
-        default_layout.setSpacing(20)
+        default_layout.setSpacing(14)
 
         # Grid layout for top metric cards
         self.metrics_grid = QGridLayout()
-        self.metrics_grid.setSpacing(15)
+        self.metrics_grid.setSpacing(12)
 
         # We will initialize the metric cards
         self.cards = {}
@@ -58,15 +61,18 @@ class DashboardView(QWidget):
         metric_configs = [
             ("Today's Sales", "₹0.00", "#6366f1"),
             ("Today's Service Income", "₹0.00", "#06b6d4"),
+            ("Today's Purchases", "₹0.00", "#ec4899"),
             ("Cash in Hand", "₹0.00", "#8fd53b"),
             ("Bank Balances", "₹0.00", "#3b82f6"),
             ("Customer Outstanding", "₹0.00", "#f59e0b"),
             ("Supplier Outstanding", "₹0.00", "#ef4444"),
-            ("Low Stock Items", "0", "#a855f7")
+            ("Stock Valuation", "₹0.00", "#14b8a6"),
+            ("Monthly Net Profit", "₹0.00", "#10b981"),
+            ("Low Stock Items", "0", "#a855f7"),
         ]
 
         for title, default_val, border_color in metric_configs:
-            is_clickable = title in ["Customer Outstanding", "Supplier Outstanding"]
+            is_clickable = title in ["Customer Outstanding", "Supplier Outstanding", "Monthly Net Profit"]
             if is_clickable:
                 card = ClickableCard(title, border_color, self)
                 card.setProperty("class", "ClickableMetricCard")
@@ -108,6 +114,23 @@ class DashboardView(QWidget):
         self.update_metrics_layout(enable_repair)
         default_layout.addLayout(self.metrics_grid)
 
+        # Monthly & Annual Business Analytics Strip
+        self.analytics_card = QFrame()
+        self.analytics_card.setProperty("class", "CardFrame")
+        analytics_layout = QHBoxLayout(self.analytics_card)
+        analytics_layout.setContentsMargins(16, 10, 16, 10)
+        analytics_layout.setSpacing(16)
+        self.analytics_title_lbl = QLabel("📊 Performance Summary")
+        self.analytics_title_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #0f172a;")
+        analytics_layout.addWidget(self.analytics_title_lbl)
+        self.analytics_month_lbl = QLabel("This Month — Sales: ₹0.00 | Purchases: ₹0.00 | Expenses: ₹0.00 | P&L: ₹0.00")
+        self.analytics_month_lbl.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #334155;")
+        analytics_layout.addWidget(self.analytics_month_lbl, 1)
+        self.analytics_year_lbl = QLabel("FY/YTD — Sales: ₹0.00 | Net Profit: ₹0.00")
+        self.analytics_year_lbl.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #0f766e;")
+        analytics_layout.addWidget(self.analytics_year_lbl)
+        default_layout.addWidget(self.analytics_card)
+
         # Bottom sections (Bank Account details and Low Stock table)
         bottom_layout = QHBoxLayout()
         bottom_layout.setSpacing(20)
@@ -127,7 +150,8 @@ class DashboardView(QWidget):
         self.bank_table.setHorizontalHeaderLabels(["Account/Bank", "Account Name", "Current Balance"])
         self.bank_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.bank_table.verticalHeader().setVisible(False)
-        self.bank_table.setFixedHeight(432)
+        self.bank_table.setMinimumHeight(260)
+        self.bank_table.setMaximumHeight(370)
         self.bank_table.setEditTriggers(QTableWidget.NoEditTriggers)
         bank_card_layout.addWidget(self.bank_table)
 
@@ -174,7 +198,8 @@ class DashboardView(QWidget):
         self.low_stock_table.setHorizontalHeaderLabels(["Product Name", "Brand / Model", "Current Stock", "Low Limit"])
         self.low_stock_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.low_stock_table.verticalHeader().setVisible(False)
-        self.low_stock_table.setFixedHeight(432)
+        self.low_stock_table.setMinimumHeight(260)
+        self.low_stock_table.setMaximumHeight(370)
         self.low_stock_table.setEditTriggers(QTableWidget.NoEditTriggers)
         low_stock_layout.addWidget(self.low_stock_table)
 
@@ -221,18 +246,22 @@ class DashboardView(QWidget):
             visible_titles.append("Today's Service Income")
             
         visible_titles.extend([
+            "Today's Purchases",
             "Cash in Hand",
             "Bank Balances",
             "Customer Outstanding",
             "Supplier Outstanding",
-            "Low Stock Items"
+            "Stock Valuation",
+            "Monthly Net Profit",
+            "Low Stock Items",
         ])
         
+        cols = 5
         for idx, title in enumerate(visible_titles):
             card = self.card_widgets[title]
             card.setVisible(True)
-            row = idx // 4
-            col = idx % 4
+            row = idx // cols
+            col = idx % cols
             self.metrics_grid.addWidget(card, row, col)
             
         # Hide any card not in visible_titles
@@ -251,16 +280,29 @@ class DashboardView(QWidget):
 
             self.update_metrics_layout(enable_repair)
 
+            main_win = self.window()
+            user_data = getattr(main_win, 'user_data', {}) if main_win else {}
+            if hasattr(self, 'purchase_order_btn'):
+                self.purchase_order_btn.setEnabled(not user_data or has_permission(user_data, "purchase", "add"))
+
             today = datetime.date.today()
+            month_start = today.replace(day=1)
+            fy_start = datetime.date(today.year if today.month >= 4 else today.year - 1, 4, 1)
             
-            # Today's Sales
-            sales_today = session.query(func.sum(SalesMaster.total_amount)).filter(SalesMaster.date == today).scalar() or 0.0
+            # Today's Sales (Net of today's Sales Returns)
+            gross_sales_today = session.query(func.sum(SalesMaster.total_amount)).filter(SalesMaster.date == today).scalar() or 0.0
+            ret_today = session.query(func.sum(SalesReturnMaster.total_amount)).filter(SalesReturnMaster.date == today).scalar() or 0.0
+            sales_today = gross_sales_today - ret_today
             self.cards["Today's Sales"].setText(f"₹{format_inr(sales_today)}")
 
             # Today's Service Income (Total amount from repair jobs logged today)
             if enable_repair:
                 service_today = session.query(func.sum(ServiceJob.total_amount)).filter(func.date(ServiceJob.created_at) == today).scalar() or 0.0
                 self.cards["Today's Service Income"].setText(f"₹{format_inr(service_today)}")
+
+            # Today's Purchases
+            purch_today = session.query(func.sum(PurchaseMaster.total_amount)).filter(PurchaseMaster.date == today).scalar() or 0.0
+            self.cards["Today's Purchases"].setText(f"₹{format_inr(purch_today)}")
 
             # Cash in Hand calculation
             cash_in = session.query(func.sum(CashTransaction.amount)).filter(CashTransaction.transaction_type == 'in').scalar() or 0.0
@@ -280,6 +322,30 @@ class DashboardView(QWidget):
             # Supplier Outstanding (payables)
             supp_outstanding = session.query(func.sum(Supplier.outstanding_balance)).scalar() or 0.0
             self.cards["Supplier Outstanding"].setText(f"₹{format_inr(supp_outstanding)}")
+
+            # Stock Valuation (Cost Price * Qty across inventory items)
+            all_products = session.query(Product).all()
+            stock_val = sum(max(p.stock_qty or 0.0, 0.0) * (p.cost_price or 0.0) for p in all_products if not getattr(p, 'is_service', False))
+            self.cards["Stock Valuation"].setText(f"₹{format_inr(stock_val)}")
+
+            # Monthly & FY P&L Summary Analytics
+            m_pnl = compute_profit_and_loss(session, month_start, today)
+            y_pnl = compute_profit_and_loss(session, fy_start, today)
+            m_net = m_pnl.get("net_profit", 0.0)
+            self.cards["Monthly Net Profit"].setText(f"₹{format_inr(m_net)}")
+            self.cards["Monthly Net Profit"].setStyleSheet(
+                f"color: {'#16a34a' if m_net >= 0 else '#dc2626'}; font-weight: bold;"
+            )
+            m_sales = session.query(func.sum(SalesMaster.total_amount)).filter(SalesMaster.date >= month_start, SalesMaster.date <= today).scalar() or 0.0
+            m_purch = session.query(func.sum(PurchaseMaster.total_amount)).filter(PurchaseMaster.date >= month_start, PurchaseMaster.date <= today).scalar() or 0.0
+            m_exp = m_pnl.get("total_indirect_exp", 0.0) + m_pnl.get("staff_salary", 0.0) + m_pnl.get("general_expenses", 0.0)
+            y_sales = session.query(func.sum(SalesMaster.total_amount)).filter(SalesMaster.date >= fy_start, SalesMaster.date <= today).scalar() or 0.0
+            self.analytics_month_lbl.setText(
+                f"Month ({month_start.strftime('%b %Y')}) — Sales: ₹{format_inr(m_sales)} | Purchases: ₹{format_inr(m_purch)} | OpEx: ₹{format_inr(m_exp)} | Net P&L: ₹{format_inr(m_net)}"
+            )
+            self.analytics_year_lbl.setText(
+                f"FY — Sales: ₹{format_inr(y_sales)} | Net Profit: ₹{format_inr(y_pnl.get('net_profit', 0.0))}"
+            )
 
             # Low Stock Items Count
             self.low_stock_title_lbl.setText("Low Stock Alerts (Per-Item Limits)")
@@ -309,9 +375,9 @@ class DashboardView(QWidget):
                 self.low_stock_table.setItem(i, 1, QTableWidgetItem(p.brand_model or p.brand or "-"))
                 qty_item = QTableWidgetItem(format_product_stock(p, session))
                 if p.stock_qty <= 0:
-                    qty_item.setForeground(Qt.red)
+                    qty_item.setForeground(QColor("#dc2626"))
                 else:
-                    qty_item.setForeground(Qt.yellow)
+                    qty_item.setForeground(QColor("#b45309"))
                 self.low_stock_table.setItem(i, 2, qty_item)
                 self.low_stock_table.setItem(i, 3, QTableWidgetItem(str(p.low_stock_limit)))
 
@@ -459,9 +525,23 @@ class DashboardView(QWidget):
 
     def open_search_result(self, res):
         main_window = self.window()
+        user_data = getattr(main_window, 'user_data', None)
         res_type = res["type"]
         res_id = res["id"]
         res_ref = res["obj_ref"]
+
+        perm_map = {
+            "Sales Invoice": "sales",
+            "Purchase Bill": "purchase",
+            "Repair Job Card": "services",
+            "Customer": "customers",
+            "Supplier": "suppliers",
+            "Product": "products",
+        }
+        mod_key = perm_map.get(res_type)
+        if user_data and mod_key and not has_permission(user_data, mod_key, "view"):
+            QMessageBox.warning(self, "Access Denied", f"You do not have permission to view {res_type} details.")
+            return
 
         if res_type == "Sales Invoice":
             if hasattr(main_window, 'sales_view'):
@@ -574,6 +654,10 @@ class DashboardView(QWidget):
 
             edit_btn = QPushButton("✏️ Edit Customer")
             edit_btn.setProperty("class", "btn-secondary")
+            main_w = self.window()
+            u_data = getattr(main_w, 'user_data', None)
+            if u_data and not has_permission(u_data, "customers", "edit"):
+                edit_btn.setEnabled(False)
             def open_edit():
                 from ui.masters.customers import CustomerDialog
                 dlg_edit = CustomerDialog(customer=cust, parent=dialog)
@@ -591,7 +675,7 @@ class DashboardView(QWidget):
                 if hasattr(main_win, 'switch_view'):
                     main_win.switch_view(1)
                     if hasattr(main_win, 'masters_view'):
-                        main_win.masters_view.set_active_tab(2)
+                        main_win.masters_view.set_active_tab(3)
                     if hasattr(main_win, 'customers_view'):
                         main_win.customers_view.search_input.setText(cust.name)
             master_btn.clicked.connect(goto_master)
@@ -692,6 +776,10 @@ class DashboardView(QWidget):
 
             edit_btn = QPushButton("✏️ Edit Supplier")
             edit_btn.setProperty("class", "btn-secondary")
+            main_w = self.window()
+            u_data = getattr(main_w, 'user_data', None)
+            if u_data and not has_permission(u_data, "suppliers", "edit"):
+                edit_btn.setEnabled(False)
             def open_edit():
                 from ui.masters.suppliers import SupplierDialog
                 dlg_edit = SupplierDialog(supplier=supp, parent=dialog)
@@ -709,7 +797,7 @@ class DashboardView(QWidget):
                 if hasattr(main_win, 'switch_view'):
                     main_win.switch_view(1)
                     if hasattr(main_win, 'masters_view'):
-                        main_win.masters_view.set_active_tab(3)
+                        main_win.masters_view.set_active_tab(4)
                     if hasattr(main_win, 'suppliers_view'):
                         main_win.suppliers_view.search_input.setText(supp.name)
             master_btn.clicked.connect(goto_master)
@@ -774,6 +862,10 @@ class DashboardView(QWidget):
             btn_layout = QHBoxLayout()
             edit_btn = QPushButton("✏️ Edit Product")
             edit_btn.setProperty("class", "btn-secondary")
+            main_w = self.window()
+            u_data = getattr(main_w, 'user_data', None)
+            if u_data and not has_permission(u_data, "products", "edit"):
+                edit_btn.setEnabled(False)
             def open_edit():
                 from ui.masters.products import ProductDialog
                 dlg_edit = ProductDialog(product=prod, parent=dialog)
@@ -812,16 +904,28 @@ class DashboardView(QWidget):
 
     def handle_card_click(self, title):
         main_win = self.window()
+        user_data = getattr(main_win, 'user_data', None)
         if title == "Customer Outstanding":
+            if user_data and not has_permission(user_data, "reports", "view"):
+                return
             if hasattr(main_win, 'switch_view'):
                 main_win.switch_view(6)  # Reports View index
                 if hasattr(main_win, 'reports_view'):
                     main_win.reports_view.tabs.setCurrentIndex(3)  # Customer Receivables tab
         elif title == "Supplier Outstanding":
+            if user_data and not has_permission(user_data, "reports", "view"):
+                return
             if hasattr(main_win, 'switch_view'):
                 main_win.switch_view(6)  # Reports View index
                 if hasattr(main_win, 'reports_view'):
                     main_win.reports_view.tabs.setCurrentIndex(4)  # Supplier Payables tab
+        elif title == "Monthly Net Profit":
+            if user_data and not has_permission(user_data, "accounting", "view"):
+                return
+            if hasattr(main_win, 'switch_view'):
+                main_win.switch_view(6)
+                if hasattr(main_win, 'reports_view') and hasattr(main_win.reports_view, 'fin_stmt_tab'):
+                    main_win.reports_view.tabs.setCurrentIndex(7)
 
     def trigger_manual_low_stock_check(self):
         main_win = self.window()
@@ -829,6 +933,11 @@ class DashboardView(QWidget):
             main_win.check_low_stock_alert(manual=True)
 
     def open_purchase_order_dialog(self):
+        main_win = self.window()
+        user_data = getattr(main_win, 'user_data', None)
+        if user_data and not has_permission(user_data, "purchase", "add"):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to create Purchase Orders.")
+            return
         from ui.inventory.purchase_order import PurchaseOrderDialog
         dlg = PurchaseOrderDialog(self)
         dlg.exec()
@@ -880,8 +989,8 @@ class DashboardView(QWidget):
                 "items": items_data
             }
             
-            os.makedirs("statements", exist_ok=True)
-            path = os.path.abspath("statements/low_stock_report.pdf")
+            stmt_dir = get_company_statements_dir()
+            path = os.path.abspath(os.path.join(stmt_dir, "low_stock_report.pdf"))
             generate_low_stock_pdf(report_data, path)
             
             QMessageBox.information(self, "Success", f"Low Stock Report PDF generated at:\n{path}")

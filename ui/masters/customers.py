@@ -22,6 +22,8 @@ class CustomerDialog(QDialog):
         self.mobile_input = QLineEdit()
         self.address_input = QLineEdit()
         self.gst_input = QLineEdit()
+        self.pan_input = QLineEdit()
+        self.pan_input.setPlaceholderText("e.g. AAAAA0000A (optional)")
         self.outstanding_input = QLineEdit()
         self.outstanding_input.setProperty("is_amount", True)
         self.outstanding_input.setText("0.00")
@@ -38,6 +40,7 @@ class CustomerDialog(QDialog):
         form_layout.addRow("Mobile Number *:", self.mobile_input)
         form_layout.addRow("Address:", self.address_input)
         form_layout.addRow("GSTIN (Optional):", self.gst_input)
+        form_layout.addRow("PAN (Optional):", self.pan_input)
         form_layout.addRow("Outstanding Balance (₹):", self.outstanding_input)
         form_layout.addRow("Credit Limit (₹, 0 = Unlimited):", self.credit_limit_input)
         form_layout.addRow("Credit Period (Days):", self.credit_days_input)
@@ -62,6 +65,7 @@ class CustomerDialog(QDialog):
             self.mobile_input.setText(self.customer.mobile)
             self.address_input.setText(self.customer.address or "")
             self.gst_input.setText(self.customer.gst or "")
+            self.pan_input.setText(getattr(self.customer, "pan", "") or "")
             self.outstanding_input.setText(str(self.customer.outstanding_balance))
             self.credit_limit_input.setText(str(float(getattr(self.customer, "credit_limit", 0.0) or 0.0)))
             self.credit_days_input.setText(str(int(getattr(self.customer, "credit_days", 0) or 0)))
@@ -70,11 +74,19 @@ class CustomerDialog(QDialog):
         name = self.name_input.text().strip()
         mobile = self.mobile_input.text().strip()
         address = self.address_input.text().strip() or None
-        gst = self.gst_input.text().strip() or None
+        gst = self.gst_input.text().strip().upper() or None
+        pan = self.pan_input.text().strip().upper() or None
 
         if not name or not mobile:
             QMessageBox.warning(self, "Validation Error", "Please fill in Name and Mobile Number.")
             return
+
+        if gst:
+            from utils.formatters import validate_gstin
+            ok_g, msg_g = validate_gstin(gst, allow_empty=True)
+            if not ok_g:
+                QMessageBox.warning(self, "Invalid GSTIN", msg_g)
+                return
 
         try:
             outstanding = float(self.outstanding_input.text())
@@ -86,20 +98,30 @@ class CustomerDialog(QDialog):
 
         session = Session()
         try:
+            dup_q = session.query(Customer).filter(Customer.mobile == mobile)
+            if self.customer:
+                dup_q = dup_q.filter(Customer.id != self.customer.id)
+            if dup_q.first():
+                QMessageBox.warning(self, "Duplicate Customer", f"Another customer with mobile number '{mobile}' already exists.")
+                return
+
+            from database import record_audit_log
             if self.customer:
                 cust = session.query(Customer).get(self.customer.id)
                 cust.name = name
                 cust.mobile = mobile
                 cust.address = address
                 cust.gst = gst
+                cust.pan = pan
                 cust.outstanding_balance = outstanding
                 cust.credit_limit = max(0.0, credit_limit)
                 cust.credit_days = max(0, credit_days)
                 self.saved_customer_id = cust.id
                 self.saved_customer_name = cust.name
+                record_audit_log(session, "UPDATE_CUSTOMER", "Customer", entity_id=cust.id, summary=f"Updated Customer {name} ({mobile})")
             else:
                 new_cust = Customer(
-                    name=name, mobile=mobile, address=address, gst=gst,
+                    name=name, mobile=mobile, address=address, gst=gst, pan=pan,
                     outstanding_balance=outstanding,
                     credit_limit=max(0.0, credit_limit),
                     credit_days=max(0, credit_days),
@@ -108,6 +130,7 @@ class CustomerDialog(QDialog):
                 session.flush()
                 self.saved_customer_id = new_cust.id
                 self.saved_customer_name = new_cust.name
+                record_audit_log(session, "CREATE_CUSTOMER", "Customer", entity_id=new_cust.id, summary=f"Created Customer {name} ({mobile})")
 
             session.commit()
             self.accept()
@@ -238,15 +261,30 @@ class CustomersView(QWidget):
             return
 
         confirm = QMessageBox.question(
-            self, "Confirm Delete", "Are you sure you want to delete this customer record? All service history and sales linking to this customer will lose integrity.",
+            self, "Confirm Delete", "Are you sure you want to delete this customer record?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if confirm == QMessageBox.Yes:
             session = Session()
             try:
+                from models import SalesMaster, SalesReturnMaster, Payment, QuotationMaster, SalesOrderMaster
+                from database import record_audit_log
                 cust = session.query(Customer).get(cust_id)
                 if cust:
+                    inv_cnt = session.query(SalesMaster).filter_by(customer_id=cust.id).count()
+                    ret_cnt = session.query(SalesReturnMaster).filter_by(customer_id=cust.id).count()
+                    pay_cnt = session.query(Payment).filter_by(party_type='customer', party_id=cust.id).count()
+                    q_cnt = session.query(QuotationMaster).filter_by(customer_id=cust.id).count()
+                    so_cnt = session.query(SalesOrderMaster).filter_by(customer_id=cust.id).count()
+                    if inv_cnt + ret_cnt + pay_cnt + q_cnt + so_cnt > 0 or abs(float(cust.outstanding_balance or 0.0)) > 0.01:
+                        QMessageBox.warning(
+                            self, "Cannot Delete Customer",
+                            f"Customer '{cust.name}' has linked transactions (Invoices: {inv_cnt}, Returns: {ret_cnt}, Payments: {pay_cnt}, Quotations/Orders: {q_cnt + so_cnt}) or non-zero balance."
+                        )
+                        return
+                    c_name = cust.name
                     session.delete(cust)
+                    record_audit_log(session, "DELETE_CUSTOMER", "Customer", entity_id=cust_id, summary=f"Deleted Customer {c_name}")
                     session.commit()
                     self.refresh_data()
             except Exception as e:

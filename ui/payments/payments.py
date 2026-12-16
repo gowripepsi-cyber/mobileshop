@@ -1177,6 +1177,15 @@ class PaymentsView(QWidget):
         if not from_data or not to_data:
             QMessageBox.warning(self, "Validation Error", "Please select valid Source and Destination accounts.")
             return
+        if from_data == to_data:
+            QMessageBox.warning(self, "Validation Error", "Source and Destination accounts cannot be the same.")
+            return
+
+        from database import validate_period_open, record_audit_log
+        ok_p, msg_p = validate_period_open(tx_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
 
         if amount <= 0:
             QMessageBox.warning(self, "Validation Error", "Transfer amount must be greater than zero.")
@@ -1261,6 +1270,10 @@ class PaymentsView(QWidget):
                 )
                 session.add(tx_in)
 
+            from utils.accounting import post_fund_transfer_voucher
+            post_fund_transfer_voucher(session, transfer)
+            record_audit_log(session, "FUND_TRANSFER", "FundTransfer", entity_id=transfer.id, summary=f"Transfer ₹{amount:.2f}: {from_name} -> {to_name}")
+
             session.commit()
             QMessageBox.information(self, "Success", f"Successfully transferred ₹{format_inr(amount)} from {from_name} to {to_name}.")
             self.t_amount.setValue(0.0)
@@ -1289,6 +1302,14 @@ class PaymentsView(QWidget):
                 session.close()
                 return
 
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(transfer.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                session.close()
+                return
+
             if transfer.to_type == 'bank':
                 bank_to = session.query(BankAccount).get(transfer.to_account_id)
                 if bank_to:
@@ -1306,8 +1327,17 @@ class PaymentsView(QWidget):
                     session.close()
                     return
 
-            # Delete the FundTransfer record
+            if transfer.from_type == 'bank':
+                bank_from = session.query(BankAccount).get(transfer.from_account_id)
+                if bank_from:
+                    bank_from.balance += transfer.amount
+
+            session.query(CashTransaction).filter_by(source_type='transfer', source_id=transfer.id).delete()
+            session.query(BankTransaction).filter_by(source_type='transfer', source_id=transfer.id).delete()
+            t_id = transfer.id
+            delete_journal_voucher(session, "fund_transfer", t_id)
             session.delete(transfer)
+            record_audit_log(session, "DELETE_FUND_TRANSFER", "FundTransfer", entity_id=t_id, summary=f"Reverted transfer ₹{transfer.amount:.2f}")
             session.commit()
             
             QMessageBox.information(self, "Success", "Transfer reverted and deleted successfully.")
@@ -1469,6 +1499,12 @@ class PaymentsView(QWidget):
             QMessageBox.warning(self, "Validation Error", "Please enter a description.")
             return
 
+        from database import validate_period_open, record_audit_log
+        ok_p, msg_p = validate_period_open(tx_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
+
         session = Session()
         try:
             target_name = ""
@@ -1535,6 +1571,10 @@ class PaymentsView(QWidget):
                 )
                 session.add(tx)
 
+            from utils.accounting import post_direct_transaction_voucher
+            post_direct_transaction_voucher(session, dt)
+            record_audit_log(session, "DIRECT_TRANSACTION", "DirectTransaction", entity_id=dt.id, summary=f"Direct {tx_type}: ₹{amount:.2f} ({desc})")
+
             session.commit()
             QMessageBox.information(self, "Success", f"Direct {tx_type.capitalize()} of ₹{format_inr(amount)} recorded in {target_name} successfully.")
             self.d_amount.setValue(0.0)
@@ -1560,6 +1600,14 @@ class PaymentsView(QWidget):
             dt = session.query(DirectTransaction).get(transaction_id)
             if not dt:
                 QMessageBox.warning(self, "Error", "Transaction record not found.")
+                session.close()
+                return
+
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(dt.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
                 session.close()
                 return
 
@@ -1594,7 +1642,10 @@ class PaymentsView(QWidget):
             for tx in bank_txs:
                 session.delete(tx)
 
+            dt_id = dt.id
+            delete_journal_voucher(session, "direct_tx", dt_id)
             session.delete(dt)
+            record_audit_log(session, "DELETE_DIRECT_TX", "DirectTransaction", entity_id=dt_id, summary=f"Deleted Direct Transaction ₹{dt.amount:.2f}")
             session.commit()
             
             QMessageBox.information(self, "Success", "Direct transaction deleted and balances reverted successfully.")
@@ -2227,12 +2278,12 @@ class PaymentsView(QWidget):
                     item_type.setForeground(Qt.darkMagenta)
                     self.cust_pending_table.setItem(row, 2, item_type)
 
-                    tot_est = (j.advance_amount or 0.0) + (j.balance or 0.0)
+                    tot_est = float(j.total_amount or 0.0) or ((j.advance_payment or 0.0) + (j.balance or 0.0))
                     item_tot = QTableWidgetItem(f"₹{format_inr(tot_est)}")
                     item_tot.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                     self.cust_pending_table.setItem(row, 3, item_tot)
 
-                    item_paid = QTableWidgetItem(f"₹{format_inr((j.advance_amount or 0.0))}")
+                    item_paid = QTableWidgetItem(f"₹{format_inr((j.paid_amount or j.advance_payment or 0.0))}")
                     item_paid.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                     self.cust_pending_table.setItem(row, 4, item_paid)
 
@@ -2411,20 +2462,21 @@ class PaymentsView(QWidget):
                 self.cust_bill_title.setText(f"Repair Job Card #{j.job_number} ({j.device_model})")
 
                 # Status Badge
+                paid_job_amt = float(j.paid_amount or j.advance_payment or 0.0)
                 if j.balance <= 0:
                     self.cust_bill_status_badge.setText("FULL PAID")
                     self.cust_bill_status_badge.setStyleSheet("background-color: #dcfce7; color: #166534; font-size: 11.5px; font-weight: 800; padding: 4px 10px; border-radius: 6px; border: 1px solid #86efac;")
-                elif (j.advance_amount or 0.0) > 0:
+                elif paid_job_amt > 0:
                     self.cust_bill_status_badge.setText("PARTIALLY PAID")
                     self.cust_bill_status_badge.setStyleSheet("background-color: #fef9c3; color: #854d0e; font-size: 11.5px; font-weight: 800; padding: 4px 10px; border-radius: 6px; border: 1px solid #fde047;")
                 else:
                     self.cust_bill_status_badge.setText("UNPAID")
                     self.cust_bill_status_badge.setStyleSheet("background-color: #fef2f2; color: #dc2626; font-size: 11.5px; font-weight: 800; padding: 4px 10px; border-radius: 6px; border: 1px solid #fecaca;")
 
-                tot_cost = (j.advance_amount or 0.0) + (j.balance or 0.0)
+                tot_cost = float(j.total_amount or 0.0) or ((j.advance_payment or 0.0) + (j.balance or 0.0))
                 self.cust_kpi_date.setText(j.created_at.strftime("%d-%m-%Y") if j.created_at else "-")
                 self.cust_kpi_total.setText(f"₹{format_inr(tot_cost)}")
-                self.cust_kpi_paid.setText(f"₹{format_inr((j.advance_amount or 0.0))}")
+                self.cust_kpi_paid.setText(f"₹{format_inr(paid_job_amt)}")
                 self.cust_kpi_balance.setText(f"₹{format_inr(j.balance)}")
 
                 payments = session.query(Payment).filter(
@@ -2432,7 +2484,7 @@ class PaymentsView(QWidget):
                     Payment.job_id == j.id
                 ).order_by(Payment.date.asc(), Payment.id.asc()).all()
 
-                has_initial = (j.advance_amount or 0.0) > 0
+                has_initial = (j.advance_payment or 0.0) > 0 and not any("Advance" in (px.remarks or "") for px in payments)
                 total_rows = len(payments) + (1 if has_initial else 0)
                 self.cust_bill_ledger_table.setRowCount(max(1, total_rows))
 
@@ -2442,7 +2494,7 @@ class PaymentsView(QWidget):
                     self.cust_bill_ledger_table.setItem(row, 0, QTableWidgetItem(d_str))
                     self.cust_bill_ledger_table.setItem(row, 1, QTableWidgetItem("Initial Advance Deposit"))
                     self.cust_bill_ledger_table.setItem(row, 2, QTableWidgetItem("Advance"))
-                    item_amt = QTableWidgetItem(f"₹{format_inr(j.advance_amount)}")
+                    item_amt = QTableWidgetItem(f"₹{format_inr(j.advance_payment)}")
                     item_amt.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                     item_amt.setForeground(Qt.darkGreen)
                     self.cust_bill_ledger_table.setItem(row, 3, item_amt)
@@ -2990,7 +3042,8 @@ class PaymentsView(QWidget):
                 
                 # Update bank balance
                 bank = session.query(BankAccount).get(bank_id)
-                bank.balance += amount
+                if bank:
+                    bank.balance += amount
 
             from database import record_audit_log
             from utils.accounting import post_payment_voucher
@@ -3042,6 +3095,10 @@ class PaymentsView(QWidget):
             # Check bank balance if paying from bank
             if mode == "Bank":
                 bank = session.query(BankAccount).get(bank_id)
+                if not bank:
+                    QMessageBox.warning(self, "Bank Required", "Selected Bank Account not found.")
+                    session.close()
+                    return
                 if bank.balance < amount:
                     QMessageBox.warning(self, "Insufficient Funds", f"Insufficient bank balance in {bank.bank_name}. Available: ₹{bank.balance:.2f}")
                     session.close()
@@ -3093,7 +3150,8 @@ class PaymentsView(QWidget):
                 
                 # Update bank balance
                 bank = session.query(BankAccount).get(bank_id)
-                bank.balance -= amount
+                if bank:
+                    bank.balance -= amount
 
             from database import record_audit_log
             from utils.accounting import post_payment_voucher

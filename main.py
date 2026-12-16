@@ -11,7 +11,7 @@ from PySide6.QtGui import QIcon
 # Restore original import function
 builtins.__import__ = _original_import
 
-from database import init_db, ensure_companies_registry, Session, Setting, User
+from database import init_db, ensure_companies_registry, Session, Setting, User, set_current_user, record_audit_log
 from styles import GLOBAL_STYLE, get_theme_stylesheet
 from ui.login_window import LoginWindow
 from ui.main_window import MainWindow
@@ -119,30 +119,46 @@ def main():
                             "role": u.role,
                             "permissions": u.get_permissions(),
                         }
+                        try:
+                            record_audit_log(
+                                sess,
+                                action="SWITCH_COMPANY",
+                                entity_type="Company",
+                                summary=f"Administrator switched into company database as '{u.username}'",
+                                username=u.username,
+                                user_id=u.id,
+                            )
+                            sess.commit()
+                        except Exception:
+                            sess.rollback()
                 finally:
                     sess.close()
             if matched_user:
                 user_data = matched_user
+                set_current_user(matched_user["username"], matched_user["id"])
                 next_mode = "switch_company"
             else:
                 user_data = None
+                set_current_user(None, None)
                 next_mode = "login"
             continue
         elif relaunch_mode == "login":
             user_data = None
+            set_current_user(None, None)
             next_mode = "login"
             continue
         else:
-            try:
-                sess = Session()
-                auto_bk = sess.query(Setting).filter_by(key='auto_backup_on_exit').first()
-                enabled = (auto_bk.value or 'true').lower() == 'true' if auto_bk else True
-                sess.close()
-                if enabled:
-                    from utils.db_backup import auto_backup_active_company
-                    auto_backup_active_company(keep_last=10)
-            except Exception:
-                pass
+            if not getattr(window, '_skip_exit_backup', False):
+                try:
+                    sess = Session()
+                    auto_bk = sess.query(Setting).filter_by(key='auto_backup_on_exit').first()
+                    enabled = (auto_bk.value or 'true').lower() == 'true' if auto_bk else True
+                    sess.close()
+                    if enabled:
+                        from utils.db_backup import auto_backup_active_company
+                        auto_backup_active_company(keep_last=10)
+                except Exception:
+                    pass
             sys.exit(0)
 
 if __name__ == "__main__":

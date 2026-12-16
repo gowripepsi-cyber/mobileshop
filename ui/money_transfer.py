@@ -380,6 +380,11 @@ class MoneyTransferView(QWidget):
 
         tx_date = datetime.date.today()
         dl_date = datetime.date.today() + datetime.timedelta(days=1)
+        from database import validate_period_open, record_audit_log, get_company_invoices_dir
+        ok_p, msg_p = validate_period_open(tx_date)
+        if not ok_p:
+            QMessageBox.warning(self, "Period Locked", msg_p)
+            return
 
         # Sub-fields
         upi_id = self.t_upi_id.text().strip() if t_type == "UPI" else None
@@ -452,23 +457,25 @@ class MoneyTransferView(QWidget):
             session.add(new_mt)
             session.flush() # get id
 
-            # Log Ledger Inflow (payment from customer)
+            # Log Ledger Inflow only when customer has already paid (Completed)
             sender_display = sender if sender else "N/A"
             desc_in = f"Inflow for Money Transfer {tx_no} from customer {sender_display}"
-            if pay_mode == "Cash":
-                tx_in = CashTransaction(
-                    date=tx_date, transaction_type='in', amount=total_amt,
-                    source_type='direct', source_id=new_mt.id, description=desc_in
-                )
-                session.add(tx_in)
-            else:
-                tx_in = BankTransaction(
-                    date=tx_date, transaction_type='deposit', account_id=pay_bank_id,
-                    amount=total_amt, source_type='direct', source_id=new_mt.id, description=desc_in
-                )
-                session.add(tx_in)
-                pay_bank_obj = session.query(BankAccount).get(pay_bank_id)
-                pay_bank_obj.balance += total_amt
+            if new_mt.status == "Completed":
+                if pay_mode == "Cash":
+                    tx_in = CashTransaction(
+                        date=tx_date, transaction_type='in', amount=total_amt,
+                        source_type='money_transfer', source_id=new_mt.id, description=desc_in
+                    )
+                    session.add(tx_in)
+                else:
+                    tx_in = BankTransaction(
+                        date=tx_date, transaction_type='deposit', account_id=pay_bank_id,
+                        amount=total_amt, source_type='money_transfer', source_id=new_mt.id, description=desc_in
+                    )
+                    session.add(tx_in)
+                    pay_bank_obj = session.query(BankAccount).get(pay_bank_id)
+                    if pay_bank_obj:
+                        pay_bank_obj.balance += total_amt
 
             # Log Ledger Outflow (transfer routed out by shop)
             beneficiary_display = beneficiary if beneficiary else "N/A"
@@ -476,17 +483,22 @@ class MoneyTransferView(QWidget):
             if payout_mode == "Cash":
                 tx_out = CashTransaction(
                     date=tx_date, transaction_type='out', amount=amount,
-                    source_type='direct', source_id=new_mt.id, description=desc_out
+                    source_type='money_transfer', source_id=new_mt.id, description=desc_out
                 )
                 session.add(tx_out)
             else:
                 tx_out = BankTransaction(
                     date=tx_date, transaction_type='withdrawal', account_id=payout_bank_id,
-                    amount=amount, source_type='direct', source_id=new_mt.id, description=desc_out
+                    amount=amount, source_type='money_transfer', source_id=new_mt.id, description=desc_out
                 )
                 session.add(tx_out)
                 payout_bank_obj = session.query(BankAccount).get(payout_bank_id)
-                payout_bank_obj.balance -= amount
+                if payout_bank_obj:
+                    payout_bank_obj.balance -= amount
+
+            from utils.accounting import post_money_transfer_voucher
+            post_money_transfer_voucher(session, new_mt)
+            record_audit_log(session, "CREATE_MONEY_TRANSFER", "MoneyTransfer", entity_id=new_mt.id, summary=f"MT {tx_no}: Amt=₹{amount:.2f}, Fee=₹{charge:.2f}, Status={new_mt.status}")
 
             session.commit()
             QMessageBox.information(self, "Success", f"Money Transfer {tx_no} submitted successfully.")
@@ -521,7 +533,19 @@ class MoneyTransferView(QWidget):
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No
                 )
                 if confirm == QMessageBox.Yes:
+                    from utils.accounting import post_money_transfer_voucher
                     mt.status = new_status
+                    desc_in = f"Inflow for Money Transfer {mt.transaction_number} (Collected)"
+                    if new_status == 'Completed':
+                        existing_in = session.query(CashTransaction).filter_by(source_type='money_transfer', source_id=mt.id, transaction_type='in').first()
+                        if not existing_in:
+                            session.add(CashTransaction(
+                                date=datetime.date.today(), transaction_type='in', amount=mt.total_amount,
+                                source_type='money_transfer', source_id=mt.id, description=desc_in
+                            ))
+                    else:
+                        session.query(CashTransaction).filter_by(source_type='money_transfer', source_id=mt.id, transaction_type='in').delete()
+                    post_money_transfer_voucher(session, mt)
                     session.commit()
                     self.refresh_data()
         except Exception as e:
@@ -565,8 +589,10 @@ class MoneyTransferView(QWidget):
                 "remarks": t.remarks
             }
 
-            os.makedirs("invoices", exist_ok=True)
-            path = os.path.abspath(f"invoices/transfer_{t.transaction_number}.pdf")
+            from database import get_company_invoices_dir
+            inv_dir = get_company_invoices_dir()
+            os.makedirs(inv_dir, exist_ok=True)
+            path = os.path.abspath(os.path.join(inv_dir, f"transfer_{t.transaction_number}.pdf"))
             generate_money_transfer_pdf(pdf_data, path)
             
             QMessageBox.information(self, "Success", f"Transfer Receipt PDF generated at:\n{path}")
@@ -597,23 +623,32 @@ class MoneyTransferView(QWidget):
                 session.close()
                 return
 
-            # Revert Payment (Inflow)
-            if mt.payment_mode == 'Bank':
-                bank_pay = session.query(BankAccount).get(mt.payment_bank_id)
-                if bank_pay:
-                    if bank_pay.balance < mt.total_amount:
-                        QMessageBox.warning(self, "Validation Error", f"Cannot delete. Customer payment bank {bank_pay.bank_name} has insufficient balance to revert.")
+            from database import validate_period_open, record_audit_log
+            from utils.accounting import delete_journal_voucher
+            ok_p, msg_p = validate_period_open(mt.date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                session.close()
+                return
+
+            # Revert Payment (Inflow) only if status was Completed (inflow recorded)
+            if mt.status == 'Completed':
+                if mt.payment_mode == 'Bank':
+                    bank_pay = session.query(BankAccount).get(mt.payment_bank_id)
+                    if bank_pay:
+                        if bank_pay.balance < mt.total_amount:
+                            QMessageBox.warning(self, "Validation Error", f"Cannot delete. Customer payment bank {bank_pay.bank_name} has insufficient balance to revert.")
+                            session.close()
+                            return
+                        bank_pay.balance -= mt.total_amount
+                else:
+                    cash_in = session.query(func.sum(CashTransaction.amount)).filter(CashTransaction.transaction_type == 'in').scalar() or 0.0
+                    cash_out = session.query(func.sum(CashTransaction.amount)).filter(CashTransaction.transaction_type == 'out').scalar() or 0.0
+                    cash_balance = cash_in - cash_out
+                    if cash_balance < mt.total_amount:
+                        QMessageBox.warning(self, "Validation Error", f"Cannot delete. Cash Ledger has insufficient balance to revert customer's payment.")
                         session.close()
                         return
-                    bank_pay.balance -= mt.total_amount
-            else:
-                cash_in = session.query(func.sum(CashTransaction.amount)).filter(CashTransaction.transaction_type == 'in').scalar() or 0.0
-                cash_out = session.query(func.sum(CashTransaction.amount)).filter(CashTransaction.transaction_type == 'out').scalar() or 0.0
-                cash_balance = cash_in - cash_out
-                if cash_balance < mt.total_amount:
-                    QMessageBox.warning(self, "Validation Error", f"Cannot delete. Cash Ledger has insufficient balance to revert customer's payment.")
-                    session.close()
-                    return
 
             # Revert Payout (Outflow)
             if mt.payout_mode == 'Bank':
@@ -621,21 +656,18 @@ class MoneyTransferView(QWidget):
                 if bank_po:
                     bank_po.balance += mt.amount
 
-            # Delete related ledger entries
-            cash_txs = session.query(CashTransaction).filter(
-                (CashTransaction.source_type == 'direct') & (CashTransaction.source_id == mt.id)
-            ).all()
-            for tx in cash_txs:
-                session.delete(tx)
+            # Delete related ledger entries (both new 'money_transfer' & any legacy 'direct' rows belonging to this MT)
+            for stype in ('money_transfer', 'direct'):
+                for tx in session.query(CashTransaction).filter_by(source_type=stype, source_id=mt.id).all():
+                    session.delete(tx)
+                for tx in session.query(BankTransaction).filter_by(source_type=stype, source_id=mt.id).all():
+                    session.delete(tx)
 
-            bank_txs = session.query(BankTransaction).filter(
-                (BankTransaction.source_type == 'direct') & (BankTransaction.source_id == mt.id)
-            ).all()
-            for tx in bank_txs:
-                session.delete(tx)
-
-            # Delete money transfer record
+            mt_id = mt.id
+            mt_no = mt.transaction_number
+            delete_journal_voucher(session, "money_transfer", mt_id)
             session.delete(mt)
+            record_audit_log(session, "DELETE_MONEY_TRANSFER", "MoneyTransfer", entity_id=mt_id, summary=f"Deleted Money Transfer {mt_no}")
             session.commit()
             
             QMessageBox.information(self, "Success", "Money Transfer record reverted and deleted successfully.")

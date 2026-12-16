@@ -461,6 +461,16 @@ class SalaryPaymentDialog(QDialog):
             # Record Cash / Bank Transaction
             txn_desc = f"Staff {ptype} [{staff_name}] ({m_val}) (Ref: {pnum})"
             if is_bank:
+                bank = session.query(BankAccount).get(bank_id)
+                if not bank:
+                    QMessageBox.warning(self, "Error", "Selected bank account not found.")
+                    session.rollback()
+                    return
+                if bank.balance < net:
+                    QMessageBox.warning(self, "Insufficient Funds", f"Insufficient funds in '{bank.bank_name}'. Available: ₹{format_inr(bank.balance)}")
+                    session.rollback()
+                    return
+                bank.balance -= net
                 session.add(BankTransaction(
                     date=p_date,
                     transaction_type='withdrawal',
@@ -735,7 +745,17 @@ class StaffView(QWidget):
         if confirm == QMessageBox.Yes:
             session = Session()
             try:
+                sal_cnt = session.query(StaffSalaryPayment).filter_by(staff_id=staff_id).count()
+                att_cnt = session.query(StaffAttendance).filter_by(staff_id=staff_id).count()
+                if sal_cnt > 0 or att_cnt > 0:
+                    QMessageBox.warning(
+                        self, "Cannot Delete Staff",
+                        f"Cannot delete staff member: {sal_cnt} salary payment(s) and {att_cnt} attendance record(s) are linked. Mark staff as Inactive instead."
+                    )
+                    return
                 session.query(Staff).filter_by(id=staff_id).delete()
+                from database import record_audit_log
+                record_audit_log(session, "DELETE_STAFF", "Staff", entity_id=staff_id, summary=f"Deleted Staff #{staff_id}")
                 session.commit()
                 self.load_data()
             except Exception as e:
@@ -1063,7 +1083,12 @@ class StaffView(QWidget):
                         QMessageBox.warning(self, "Period Locked", msg_p)
                         return
                 session.query(CashTransaction).filter_by(source_type='salary', source_id=payment_id).delete()
-                session.query(BankTransaction).filter_by(source_type='salary', source_id=payment_id).delete()
+                b_txs = session.query(BankTransaction).filter_by(source_type='salary', source_id=payment_id).all()
+                for b_tx in b_txs:
+                    bk = session.query(BankAccount).get(b_tx.account_id)
+                    if bk:
+                        bk.balance += b_tx.amount
+                    session.delete(b_tx)
                 delete_journal_voucher(session, "salary", payment_id)
                 session.query(StaffSalaryPayment).filter_by(id=payment_id).delete()
                 record_audit_log(session, "DELETE_SALARY", "StaffSalaryPayment", entity_id=payment_id, summary=f"Deleted Salary Record #{payment_id}")

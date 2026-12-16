@@ -464,6 +464,10 @@ class MainWindow(QMainWindow):
             header_btn.arrow_lbl.setText("▾" if new_state else "▸")
 
     def switch_view(self, index, auto_expand=True):
+        from utils.permissions import can_access_nav_index, enforce_ui_permissions
+        if not can_access_nav_index(self.user_data, index):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to access this module.")
+            return
         # Prevent switching to hidden sidebar buttons (via shortcuts)
         if index in self.nav_buttons and self.nav_buttons[index].isHidden():
             return
@@ -489,7 +493,6 @@ class MainWindow(QMainWindow):
         if hasattr(widget, "refresh_data"):
             widget.refresh_data()
 
-        from utils.permissions import enforce_ui_permissions
         enforce_ui_permissions(self)
 
     def update_header_title_for_index(self, index):
@@ -564,11 +567,29 @@ class MainWindow(QMainWindow):
                 w.retranslate_ui()
 
     def open_master_tab(self, tab_index):
+        from utils.permissions import has_permission
+        tab_perm_map = {
+            0: "products",
+            1: "categories",
+            2: "products",
+            3: "customers",
+            4: "suppliers",
+            5: "products",
+            6: "products",
+        }
+        mod = tab_perm_map.get(tab_index, "products")
+        if not has_permission(self.user_data, mod, "view"):
+            QMessageBox.warning(self, "Access Denied", f"You do not have permission to view {mod}.")
+            return
         self.switch_view(1)
         if hasattr(self, 'masters_view'):
             self.masters_view.set_active_tab(tab_index)
 
     def open_bank_master_tab(self):
+        from utils.permissions import has_permission
+        if not has_permission(self.user_data, "bank_accounts", "view"):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to view Bank Accounts.")
+            return
         self.switch_view(9)
         if hasattr(self, 'bank_cash_view'):
             idx = self.bank_cash_view.tabs.indexOf(getattr(self.bank_cash_view, 'bank_master_tab', None))
@@ -578,15 +599,29 @@ class MainWindow(QMainWindow):
                 self.bank_cash_view.set_active_tab(5)
 
     def handle_universal_add(self):
+        from utils.permissions import has_permission
         if self.stacked_widget.currentIndex() == 9:
+            if not has_permission(self.user_data, "bank_accounts", "add"):
+                QMessageBox.warning(self, "Access Denied", "You do not have permission to add bank accounts.")
+                return
             if hasattr(self, 'bank_cash_view'):
                 self.bank_cash_view.handle_add_bank()
         else:
             self.switch_view(1)
             if hasattr(self, 'masters_view'):
+                idx = self.masters_view.tabs.currentIndex() if hasattr(self.masters_view, 'tabs') else 0
+                tab_perm_map = {0: "products", 1: "categories", 2: "products", 3: "customers", 4: "suppliers", 5: "products", 6: "products"}
+                mod = tab_perm_map.get(idx, "products")
+                if not has_permission(self.user_data, mod, "add"):
+                    QMessageBox.warning(self, "Access Denied", f"You do not have permission to add {mod}.")
+                    return
                 self.masters_view.trigger_add_action()
 
     def open_company_manager(self):
+        from utils.permissions import has_permission
+        if not has_permission(self.user_data, "company_management", "view"):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to manage companies.")
+            return
         from ui.company_dialog import CompanyManagerDialog
         dlg = CompanyManagerDialog(parent=self)
         if dlg.exec() == CompanyManagerDialog.Accepted and dlg.switched_company:

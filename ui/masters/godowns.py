@@ -742,6 +742,13 @@ class GodownTransferDialog(QDialog):
 
         session = Session()
         try:
+            from database import validate_period_open, record_audit_log
+            from models import ProductSerial
+            ok_p, msg_p = validate_period_open(trf_date, session=session)
+            if not ok_p:
+                QMessageBox.warning(self, "Period Locked", msg_p)
+                return
+
             # Check transfer number uniqueness
             existing = session.query(GodownTransfer).filter_by(transfer_number=trf_no).first()
             if existing:
@@ -793,6 +800,18 @@ class GodownTransferDialog(QDialog):
                 if to_id:
                     adjust_godown_stock(session, to_id, item["product_id"], +item["base_qty"])
 
+                # Update InStock serial numbers belonging to source godown
+                qty_int = max(0, int(round(float(item["base_qty"] or 0))))
+                if qty_int > 0:
+                    sn_q = session.query(ProductSerial).filter(
+                        ProductSerial.product_id == item["product_id"],
+                        ProductSerial.status == "InStock",
+                        ProductSerial.godown_id == from_id,
+                    ).limit(qty_int).all()
+                    for ps in sn_q:
+                        ps.godown_id = to_id
+
+            record_audit_log(session, "GODOWN_TRANSFER", "GodownTransfer", entity_id=transfer.id, summary=f"Transfer {trf_no}: {len(self.transfer_items)} items moved")
             session.commit()
             QMessageBox.information(
                 self, "Transfer Completed",
@@ -871,6 +890,20 @@ class GodownsView(QWidget):
         self.transfer_btn.setFixedHeight(38)
         self.transfer_btn.clicked.connect(self.open_stock_transfer)
         top_bar.addWidget(self.transfer_btn)
+
+        self.trf_hist_btn = QPushButton("📜 Transfer History")
+        self.trf_hist_btn.setToolTip("View or revert past godown stock transfers")
+        self.trf_hist_btn.setProperty("class", "btn-secondary")
+        self.trf_hist_btn.setFixedHeight(38)
+        self.trf_hist_btn.clicked.connect(self.open_transfer_history)
+        top_bar.addWidget(self.trf_hist_btn)
+
+        self.set_default_btn = QPushButton("★ Set Default")
+        self.set_default_btn.setToolTip("Mark selected godown as primary default")
+        self.set_default_btn.setProperty("class", "btn-secondary")
+        self.set_default_btn.setFixedHeight(38)
+        self.set_default_btn.clicked.connect(self.set_as_default)
+        top_bar.addWidget(self.set_default_btn)
 
         self.view_stock_btn = QPushButton("📋 View Stock")
         self.view_stock_btn.setToolTip("View stock stored in selected godown")
@@ -1024,6 +1057,79 @@ class GodownsView(QWidget):
         dialog = GodownTransferDialog(from_godown_id=from_id, parent=self)
         if dialog.exec_():
             self.refresh_data()
+
+    def open_transfer_history(self):
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QTableWidget, QTableWidgetItem, QHeaderView, QPushButton, QHBoxLayout, QLabel
+        from database import validate_period_open, record_audit_log
+        from utils.godown_utils import get_location_stock
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Godown Stock Transfer History")
+        dlg.resize(820, 460)
+        v = QVBoxLayout(dlg)
+        tbl = QTableWidget(0, 7)
+        tbl.setHorizontalHeaderLabels(["Transfer #", "Date", "From", "To", "Items", "Notes", "Action"])
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        tbl.verticalHeader().setVisible(False)
+        v.addWidget(tbl)
+
+        def _reload():
+            sess = Session()
+            try:
+                rows = sess.query(GodownTransfer).order_by(GodownTransfer.id.desc()).limit(100).all()
+                gmap = {g.id: g.name for g in sess.query(Godown).all()}
+                tbl.setRowCount(len(rows))
+                for idx, trf in enumerate(rows):
+                    tbl.setItem(idx, 0, QTableWidgetItem(trf.transfer_number or ""))
+                    tbl.setItem(idx, 1, QTableWidgetItem(trf.date.strftime("%Y-%m-%d") if trf.date else "-"))
+                    tbl.setItem(idx, 2, QTableWidgetItem(gmap.get(trf.from_godown_id, "Main Shop")))
+                    tbl.setItem(idx, 3, QTableWidgetItem(gmap.get(trf.to_godown_id, "Main Shop")))
+                    tbl.setItem(idx, 4, QTableWidgetItem(f"{trf.total_items} ({trf.total_qty:g})"))
+                    tbl.setItem(idx, 5, QTableWidgetItem(trf.notes or "-"))
+                    rev_btn = QPushButton("Revert")
+                    rev_btn.setProperty("class", "btn-action-delete")
+                    rev_btn.clicked.connect(lambda checked=False, tid=trf.id: _revert(tid))
+                    tbl.setCellWidget(idx, 6, rev_btn)
+            finally:
+                sess.close()
+
+        def _revert(tid):
+            if QMessageBox.question(dlg, "Confirm Revert", "Revert this stock transfer?", QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                return
+            sess = Session()
+            try:
+                trf = sess.query(GodownTransfer).get(tid)
+                if not trf:
+                    return
+                ok_p, msg_p = validate_period_open(trf.date, session=sess)
+                if not ok_p:
+                    QMessageBox.warning(dlg, "Period Locked", msg_p)
+                    return
+                for it in trf.items:
+                    if trf.to_godown_id:
+                        avail = get_location_stock(sess, trf.to_godown_id, it.product_id)
+                        if avail < float(it.base_qty or 0) - 0.0001:
+                            QMessageBox.warning(dlg, "Cannot Revert", "Destination godown stock was already consumed.")
+                            return
+                for it in trf.items:
+                    b_qty = float(it.base_qty or 0)
+                    if trf.to_godown_id:
+                        adjust_godown_stock(sess, trf.to_godown_id, it.product_id, -b_qty)
+                    if trf.from_godown_id:
+                        adjust_godown_stock(sess, trf.from_godown_id, it.product_id, +b_qty)
+                t_no = trf.transfer_number
+                sess.delete(trf)
+                record_audit_log(sess, "REVERT_GODOWN_TRANSFER", "GodownTransfer", entity_id=tid, summary=f"Reverted Transfer {t_no}")
+                sess.commit()
+                _reload()
+                self.refresh_data()
+            except Exception as exc:
+                sess.rollback()
+                QMessageBox.critical(dlg, "Error", f"Revert failed: {exc}")
+            finally:
+                sess.close()
+
+        _reload()
+        dlg.exec()
 
     def set_as_default(self):
         godown = self.get_selected_godown()

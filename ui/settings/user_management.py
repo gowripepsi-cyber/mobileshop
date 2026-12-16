@@ -4,8 +4,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, 
 from PySide6.QtCore import Qt
 import datetime
 import json
-from database import Session, User, get_hash
-from utils.permissions import MODULE_CATEGORIES, get_default_admin_permissions
+from database import Session, User, get_hash, record_audit_log
+from utils.permissions import MODULE_CATEGORIES, get_default_admin_permissions, has_permission
 from utils.ui_helpers import setup_password_toggle
 
 from PySide6.QtGui import QFont, QColor, QBrush
@@ -63,6 +63,7 @@ class ResetPasswordDialog(QDialog):
             user = session.query(User).filter_by(username=self.username).first()
             if user:
                 user.password_hash = get_hash(new_pass)
+                record_audit_log(session, "USER_PASSWORD_RESET", "User", user.id, f"Password reset for '{user.username}'")
                 session.commit()
                 QMessageBox.information(self, "Success", f"Password for '{self.username}' reset successfully.")
                 self.accept()
@@ -329,6 +330,8 @@ class UserEditDialog(QDialog):
                 else:
                     user.set_permissions(self.get_permissions_from_tree())
                 session.add(user)
+                session.flush()
+                record_audit_log(session, "USER_CREATE", "User", user.id, f"Created user '{username}' role='{role}'")
             else:
                 user = session.query(User).get(self.user_obj.id)
                 user.full_name = full_name
@@ -338,6 +341,7 @@ class UserEditDialog(QDialog):
                     user.set_permissions(get_default_admin_permissions())
                 else:
                     user.set_permissions(self.get_permissions_from_tree())
+                record_audit_log(session, "USER_UPDATE", "User", user.id, f"Updated user '{user.username}' role='{role}' active={is_active}")
 
             session.commit()
             QMessageBox.information(self, "Success", "User profile saved successfully.")
@@ -456,11 +460,17 @@ class UserManagementView(QWidget):
         return {}
 
     def add_user(self):
+        if not has_permission(self.get_current_user_data(), "user_management", "add"):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to add users.")
+            return
         dlg = UserEditDialog(current_user_data=self.get_current_user_data(), parent=self)
         if dlg.exec() == QDialog.Accepted:
             self.refresh_data()
 
     def edit_user(self):
+        if not has_permission(self.get_current_user_data(), "user_management", "edit"):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to edit users.")
+            return
         uid = self.get_selected_user_id()
         if uid is None:
             QMessageBox.information(self, "No Selection", "Please select a user to edit.")
@@ -479,6 +489,9 @@ class UserManagementView(QWidget):
             session.close()
 
     def reset_password(self):
+        if not has_permission(self.get_current_user_data(), "user_management", "edit"):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to reset user passwords.")
+            return
         uid = self.get_selected_user_id()
         if uid is None:
             QMessageBox.information(self, "No Selection", "Please select a user to reset password.")
@@ -494,12 +507,15 @@ class UserManagementView(QWidget):
             session.close()
 
     def toggle_user_status(self):
+        curr_user = self.get_current_user_data()
+        if not has_permission(curr_user, "user_management", "edit"):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to modify users.")
+            return
         uid = self.get_selected_user_id()
         if uid is None:
             QMessageBox.information(self, "No Selection", "Please select a user.")
             return
 
-        curr_user = self.get_current_user_data()
         if curr_user.get("id") == uid:
             QMessageBox.warning(self, "Security Restriction", "You cannot disable your own active account.")
             return
@@ -515,6 +531,7 @@ class UserManagementView(QWidget):
                         return
 
                 u.is_active = not u.is_active
+                record_audit_log(session, "USER_STATUS_CHANGE", "User", u.id, f"User '{u.username}' active={u.is_active}")
                 session.commit()
                 self.refresh_data()
         except Exception as e:
@@ -524,12 +541,15 @@ class UserManagementView(QWidget):
             session.close()
 
     def delete_user(self):
+        curr_user = self.get_current_user_data()
+        if not has_permission(curr_user, "user_management", "delete"):
+            QMessageBox.warning(self, "Access Denied", "You do not have permission to delete users.")
+            return
         uid = self.get_selected_user_id()
         if uid is None:
             QMessageBox.information(self, "No Selection", "Please select a user to delete.")
             return
 
-        curr_user = self.get_current_user_data()
         if curr_user.get("id") == uid:
             QMessageBox.warning(self, "Security Restriction", "You cannot delete your own logged-in account.")
             return
@@ -550,7 +570,10 @@ class UserManagementView(QWidget):
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No
                 )
                 if confirm == QMessageBox.Yes:
+                    uname = u.username
+                    uid_del = u.id
                     session.delete(u)
+                    record_audit_log(session, "USER_DELETE", "User", uid_del, f"Deleted user '{uname}'")
                     session.commit()
                     self.refresh_data()
         except Exception as e:

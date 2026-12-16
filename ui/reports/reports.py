@@ -11,7 +11,14 @@ from PySide6.QtGui import QColor
 from utils.formatters import format_inr, calculate_gst_line, effective_sale_tax_mode
 from database import Session
 from sqlalchemy.orm import joinedload
-from models import Product, Customer, Supplier, BankAccount, SalesMaster, SalesItem, PurchaseMaster, PurchaseItem, ServiceJob, ServicePart, CashTransaction, BankTransaction, Payment, SalesReturnMaster, SalesReturnItem, PurchaseReturnMaster, PurchaseReturnItem, Godown, GodownStock
+from models import (
+    Product, Customer, Supplier, BankAccount, SalesMaster, SalesItem,
+    PurchaseMaster, PurchaseItem, ServiceJob, ServicePart, CashTransaction,
+    BankTransaction, Payment, SalesReturnMaster, SalesReturnItem,
+    PurchaseReturnMaster, PurchaseReturnItem, Godown, GodownStock,
+    ExistingStockMaster, ExistingStockItem, GodownTransfer, GodownTransferItem,
+    StockAdjustment, StockAdjustmentItem
+)
 from utils.unit_converter import format_product_stock
 
 class _ReportsTabCompat:
@@ -30,6 +37,14 @@ class _ReportsTabCompat:
 
     def widget(self, index):
         return self._rv.report_stack.widget(index)
+
+    def indexOf(self, w):
+        return self._rv.report_stack.indexOf(w)
+
+    def setTabVisible(self, index, visible):
+        btn = self._rv._nav_buttons.get(index)
+        if btn is not None:
+            btn.setVisible(visible)
 
 
 class ReportsView(QWidget):
@@ -90,6 +105,7 @@ class ReportsView(QWidget):
             7: ("Financial Statements", "Trial Balance, Trading & P&L, and Balance Sheet snapshot"),
             8: ("Receivables & Payables Ageing", "Overdue invoice ageing across 0-30, 31-60, 61-90 & 90+ days"),
             9: ("Audit Trail & Security Logs", "Chronological user activity & financial event audit log"),
+            10: ("Stock Ledger (Movement Register)", "Chronological inward/outward stock movements with running quantity balance"),
         }
 
         groups = [
@@ -107,6 +123,7 @@ class ReportsView(QWidget):
             ]),
             ("INVENTORY & EXPORTS", [
                 (1, "Inventory Profitability"),
+                (10, "Stock Ledger"),
                 (2, "Export Data Reports"),
             ]),
         ]
@@ -230,6 +247,10 @@ class ReportsView(QWidget):
         self.audit_tab = AuditTrailTab()
         self.report_stack.addWidget(self.audit_tab)           # 9
 
+        self.stock_ledger_tab = QWidget()
+        self.setup_stock_ledger_tab()
+        self.report_stack.addWidget(self.stock_ledger_tab)    # 10
+
         stack_frame = QFrame()
         stack_frame.setStyleSheet(
             "QFrame { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; }"
@@ -262,6 +283,8 @@ class ReportsView(QWidget):
             self.report_stack.widget(idx).refresh_data()
         elif idx == 5:
             self.fetch_gst_data()
+        elif idx == 10:
+            self.refresh_stock_ledger()
         else:
             self.refresh_data()
 
@@ -269,6 +292,8 @@ class ReportsView(QWidget):
         w = self.report_stack.widget(idx)
         if w in (self.accounting_tab, self.fin_stmt_tab, self.ageing_tab, self.audit_tab):
             w.refresh_data()
+        elif idx == 10:
+            self.refresh_stock_ledger()
 
     def _make_treasury_kpi(self, title, default_val, accent_color):
         card = QFrame()
@@ -303,13 +328,33 @@ class ReportsView(QWidget):
             kpi_row.addWidget(c, 1)
         outer.addLayout(kpi_row)
 
-        # 2. Search / Filter Strip
+        # 2. Search / Date Filter Strip
         f_row = QHBoxLayout()
         self.ledger_search_input = QLineEdit()
         self.ledger_search_input.setPlaceholderText("Filter ledger entries by description, bank name, or date...")
         self.ledger_search_input.setFixedHeight(36)
         self.ledger_search_input.textChanged.connect(self._filter_ledger_tables)
         f_row.addWidget(self.ledger_search_input, 1)
+
+        self.ledger_date_chk = QCheckBox("Date Range:")
+        self.ledger_date_chk.toggled.connect(self.refresh_data)
+        f_row.addWidget(self.ledger_date_chk)
+        self.ledger_from_date = QDateEdit(QDate.currentDate().addMonths(-1))
+        self.ledger_from_date.setCalendarPopup(True)
+        self.ledger_from_date.setDisplayFormat("yyyy-MM-dd")
+        self.ledger_from_date.setFixedWidth(115)
+        f_row.addWidget(self.ledger_from_date)
+        f_row.addWidget(QLabel("to"))
+        self.ledger_to_date = QDateEdit(QDate.currentDate())
+        self.ledger_to_date.setCalendarPopup(True)
+        self.ledger_to_date.setDisplayFormat("yyyy-MM-dd")
+        self.ledger_to_date.setFixedWidth(115)
+        f_row.addWidget(self.ledger_to_date)
+        btn_apply_ld = QPushButton("Apply")
+        btn_apply_ld.setProperty("class", "btn-secondary")
+        btn_apply_ld.setFixedHeight(34)
+        btn_apply_ld.clicked.connect(self.refresh_data)
+        f_row.addWidget(btn_apply_ld)
         outer.addLayout(f_row)
 
         # 3. Split Cash & Bank Ledger Cards
@@ -901,7 +946,14 @@ class ReportsView(QWidget):
         session = Session()
         try:
             # 1. Populate Cash Ledger
-            cash_tx = session.query(CashTransaction).order_by(CashTransaction.date.desc(), CashTransaction.id.desc()).all()
+            cash_q = session.query(CashTransaction)
+            bank_q = session.query(BankTransaction)
+            if hasattr(self, "ledger_date_chk") and self.ledger_date_chk.isChecked():
+                lf = self.ledger_from_date.date().toPython()
+                lt = self.ledger_to_date.date().toPython()
+                cash_q = cash_q.filter(CashTransaction.date >= lf, CashTransaction.date <= lt)
+                bank_q = bank_q.filter(BankTransaction.date >= lf, BankTransaction.date <= lt)
+            cash_tx = cash_q.order_by(CashTransaction.date.desc(), CashTransaction.id.desc()).all()
             self.cash_table.setRowCount(len(cash_tx))
             total_cash_in = 0.0
             total_cash_out = 0.0
@@ -935,7 +987,7 @@ class ReportsView(QWidget):
             self.cash_balance_lbl.setText(f"₹{format_inr(cash_balance)}")
 
             # 2. Populate Bank Ledger
-            bank_tx = session.query(BankTransaction).order_by(BankTransaction.date.desc(), BankTransaction.id.desc()).all()
+            bank_tx = bank_q.order_by(BankTransaction.date.desc(), BankTransaction.id.desc()).all()
             self.bank_table.setRowCount(len(bank_tx))
             for i, tx in enumerate(bank_tx):
                 self.bank_table.setItem(i, 0, QTableWidgetItem(tx.date.strftime("%Y-%m-%d")))
@@ -1671,15 +1723,17 @@ class ReportsView(QWidget):
 
             transactions = []
 
-            # 1. Sales Invoices
+            # 1. Sales Invoices (avoid double-counting tracked Payment rows)
             sales = session.query(SalesMaster).filter_by(customer_id=cust_id).all()
             for s in sales:
+                tracked_sum = sum(float(tp.amount or 0.0) for tp in session.query(Payment).filter_by(sales_id=s.id).all())
+                untracked_paid = round(max(0.0, float(s.paid_amount or 0.0) - tracked_sum), 2)
                 transactions.append({
                     "date": s.date,
                     "ref": s.invoice_number,
                     "desc": "Sales Invoice Billing",
                     "debit": s.total_amount,
-                    "credit": s.paid_amount
+                    "credit": untracked_paid
                 })
 
             # 2. Service Center repair jobs (linked by mobile number)
@@ -1811,14 +1865,16 @@ class ReportsView(QWidget):
 
             transactions = []
 
-            # 1. Purchase Bills
+            # 1. Purchase Bills (avoid double-counting tracked Payment rows)
             purchases = session.query(PurchaseMaster).filter_by(supplier_id=supp_id).all()
             for p in purchases:
+                tracked_sum = sum(float(tp.amount or 0.0) for tp in session.query(Payment).filter_by(purchase_id=p.id).all())
+                untracked_paid = round(max(0.0, float(p.paid_amount or 0.0) - tracked_sum), 2)
                 transactions.append({
                     "date": p.date,
                     "ref": p.invoice_number,
                     "desc": "Purchase Bill Billing",
-                    "debit": p.paid_amount,
+                    "debit": untracked_paid,
                     "credit": p.total_amount
                 })
 
@@ -2215,6 +2271,46 @@ class ReportsView(QWidget):
         gstr2_layout.addWidget(self.gstr2_table)
         self.gstr_subtabs.addTab(gstr2_tab, "📑 GSTR-2 (Purchases ITC)")
 
+        # GSTR-3B Summary Tab
+        gstr3b_tab = QWidget()
+        gstr3b_l = QVBoxLayout(gstr3b_tab)
+        self.gstr3b_table = QTableWidget(0, 6)
+        self.gstr3b_table.setHorizontalHeaderLabels(["GSTR-3B Section", "Taxable Value (₹)", "IGST (₹)", "CGST (₹)", "SGST (₹)", "Total Tax (₹)"])
+        self.gstr3b_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        gstr3b_l.addWidget(self.gstr3b_table)
+        self.gstr_subtabs.addTab(gstr3b_tab, "📋 GSTR-3B Summary")
+
+        # B2B / B2CS Tab
+        b2b_tab = QWidget()
+        b2b_l = QVBoxLayout(b2b_tab)
+        b2b_l.addWidget(QLabel("<b>B2B Registered Invoices (GSTIN Holders):</b>"))
+        self.b2b_table = QTableWidget(0, 8)
+        self.b2b_table.setHorizontalHeaderLabels(["Invoice No", "Date", "Customer", "GSTIN", "POS", "Taxable (₹)", "Total GST (₹)", "Total (₹)"])
+        self.b2b_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        b2b_l.addWidget(self.b2b_table, 1)
+        b2b_l.addWidget(QLabel("<b>B2CS Consolidated Supplies (Unregistered):</b>"))
+        self.b2cs_table = QTableWidget(0, 8)
+        self.b2cs_table.setHorizontalHeaderLabels(["POS", "Supply Type", "Rate %", "Taxable (₹)", "CGST (₹)", "SGST (₹)", "IGST (₹)", "Total GST (₹)"])
+        self.b2cs_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        b2b_l.addWidget(self.b2cs_table, 1)
+        self.gstr_subtabs.addTab(b2b_tab, "🏢 B2B && B2CS")
+
+        # CDNR & HSN Tab
+        hsn_tab = QWidget()
+        hsn_l = QVBoxLayout(hsn_tab)
+        hsn_l.addWidget(QLabel("<b>HSN / SAC Outward Summary:</b>"))
+        self.hsn_table = QTableWidget(0, 8)
+        self.hsn_table.setHorizontalHeaderLabels(["HSN/SAC", "UQC", "Total Qty", "Taxable (₹)", "IGST (₹)", "CGST (₹)", "SGST (₹)", "Total Value (₹)"])
+        self.hsn_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.hsn_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        hsn_l.addWidget(self.hsn_table, 1)
+        hsn_l.addWidget(QLabel("<b>Credit / Debit Notes (CDNR):</b>"))
+        self.cdnr_table = QTableWidget(0, 7)
+        self.cdnr_table.setHorizontalHeaderLabels(["Note Type", "Note No", "Date", "Party", "GSTIN", "Taxable (₹)", "Total Note (₹)"])
+        self.cdnr_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        hsn_l.addWidget(self.cdnr_table, 1)
+        self.gstr_subtabs.addTab(hsn_tab, "🏷️ HSN && CDNR")
+
         main_layout.addWidget(self.gstr_subtabs)
 
     def fetch_gst_data(self):
@@ -2450,6 +2546,69 @@ class ReportsView(QWidget):
             
             net_tot_txt = f"₹{format_inr(tot_net)} (Payable)" if tot_net >= 0 else f"₹{format_inr(abs(tot_net))} (ITC)"
             self.gst_slabs_table.setItem(tot_row, 11, QTableWidgetItem(net_tot_txt))
+
+            # Populate B2B, B2CS, GSTR-3B, HSN, CDNR sub-tabs from consolidated compliance engine
+            if hasattr(self, "gstr3b_table"):
+                r3b = comp.get("gstr3b_rows", [])
+                self.gstr3b_table.setRowCount(len(r3b))
+                for idx_r, row_d in enumerate(r3b):
+                    self.gstr3b_table.setItem(idx_r, 0, QTableWidgetItem(row_d["Section"]))
+                    self.gstr3b_table.setItem(idx_r, 1, QTableWidgetItem(format_inr(row_d["Taxable Value"])))
+                    self.gstr3b_table.setItem(idx_r, 2, QTableWidgetItem(format_inr(row_d["IGST"])))
+                    self.gstr3b_table.setItem(idx_r, 3, QTableWidgetItem(format_inr(row_d["CGST"])))
+                    self.gstr3b_table.setItem(idx_r, 4, QTableWidgetItem(format_inr(row_d["SGST"])))
+                    self.gstr3b_table.setItem(idx_r, 5, QTableWidgetItem(format_inr(row_d["Total Tax"])))
+
+            if hasattr(self, "b2b_table"):
+                b2b_r = comp.get("b2b_rows", [])
+                self.b2b_table.setRowCount(len(b2b_r))
+                for idx_r, row_d in enumerate(b2b_r):
+                    self.b2b_table.setItem(idx_r, 0, QTableWidgetItem(row_d["Invoice No"]))
+                    self.b2b_table.setItem(idx_r, 1, QTableWidgetItem(row_d["Date"]))
+                    self.b2b_table.setItem(idx_r, 2, QTableWidgetItem(row_d["Customer"]))
+                    self.b2b_table.setItem(idx_r, 3, QTableWidgetItem(row_d["GSTIN"]))
+                    self.b2b_table.setItem(idx_r, 4, QTableWidgetItem(row_d["POS"]))
+                    self.b2b_table.setItem(idx_r, 5, QTableWidgetItem(format_inr(row_d["Taxable Value"])))
+                    self.b2b_table.setItem(idx_r, 6, QTableWidgetItem(format_inr(row_d["Total GST"])))
+                    self.b2b_table.setItem(idx_r, 7, QTableWidgetItem(format_inr(row_d["Invoice Total"])))
+
+            if hasattr(self, "b2cs_table"):
+                b2cs_r = comp.get("b2cs_rows", [])
+                self.b2cs_table.setRowCount(len(b2cs_r))
+                for idx_r, row_d in enumerate(b2cs_r):
+                    self.b2cs_table.setItem(idx_r, 0, QTableWidgetItem(row_d["POS"]))
+                    self.b2cs_table.setItem(idx_r, 1, QTableWidgetItem(row_d["Supply Type"]))
+                    self.b2cs_table.setItem(idx_r, 2, QTableWidgetItem(f"{row_d.get('GST Rate', 0):.0f}%"))
+                    self.b2cs_table.setItem(idx_r, 3, QTableWidgetItem(format_inr(row_d["Taxable Value"])))
+                    self.b2cs_table.setItem(idx_r, 4, QTableWidgetItem(format_inr(row_d["CGST"])))
+                    self.b2cs_table.setItem(idx_r, 5, QTableWidgetItem(format_inr(row_d["SGST"])))
+                    self.b2cs_table.setItem(idx_r, 6, QTableWidgetItem(format_inr(row_d["IGST"])))
+                    self.b2cs_table.setItem(idx_r, 7, QTableWidgetItem(format_inr(row_d["Total GST"])))
+
+            if hasattr(self, "hsn_table"):
+                hsn_r = comp.get("hsn_rows", [])
+                self.hsn_table.setRowCount(len(hsn_r))
+                for idx_r, row_d in enumerate(hsn_r):
+                    self.hsn_table.setItem(idx_r, 0, QTableWidgetItem(row_d["HSN"]))
+                    self.hsn_table.setItem(idx_r, 1, QTableWidgetItem(row_d["UQC"]))
+                    self.hsn_table.setItem(idx_r, 2, QTableWidgetItem(f"{row_d['Total Qty']:.2f}"))
+                    self.hsn_table.setItem(idx_r, 3, QTableWidgetItem(format_inr(row_d["Taxable Value"])))
+                    self.hsn_table.setItem(idx_r, 4, QTableWidgetItem(format_inr(row_d["IGST"])))
+                    self.hsn_table.setItem(idx_r, 5, QTableWidgetItem(format_inr(row_d["CGST"])))
+                    self.hsn_table.setItem(idx_r, 6, QTableWidgetItem(format_inr(row_d["SGST"])))
+                    self.hsn_table.setItem(idx_r, 7, QTableWidgetItem(format_inr(row_d["Total Value"])))
+
+            if hasattr(self, "cdnr_table"):
+                cdnr_r = comp.get("cdnr_rows", [])
+                self.cdnr_table.setRowCount(len(cdnr_r))
+                for idx_r, row_d in enumerate(cdnr_r):
+                    self.cdnr_table.setItem(idx_r, 0, QTableWidgetItem(row_d["Note Type"]))
+                    self.cdnr_table.setItem(idx_r, 1, QTableWidgetItem(row_d["Note No"]))
+                    self.cdnr_table.setItem(idx_r, 2, QTableWidgetItem(row_d["Date"]))
+                    self.cdnr_table.setItem(idx_r, 3, QTableWidgetItem(row_d["Party"]))
+                    self.cdnr_table.setItem(idx_r, 4, QTableWidgetItem(row_d["GSTIN"]))
+                    self.cdnr_table.setItem(idx_r, 5, QTableWidgetItem(format_inr(row_d["Taxable Value"])))
+                    self.cdnr_table.setItem(idx_r, 6, QTableWidgetItem(format_inr(row_d["Note Total"])))
 
             # Update summary header cards
             self.lbl_taxable_sales.setText(f"₹{format_inr(total_taxable_sales)}")
@@ -2690,6 +2849,175 @@ class ReportsView(QWidget):
             QMessageBox.information(self, "Success", f"E-Way Bill JSON exported to:\n{file_path}")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to export E-Way Bill JSON: {e}")
+        finally:
+            session.close()
+
+    def setup_stock_ledger_tab(self):
+        layout = QVBoxLayout(self.stock_ledger_tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(QLabel("Product:"))
+        self.sl_prod_combo = QComboBox()
+        self.sl_prod_combo.setMinimumWidth(240)
+        self.sl_prod_combo.currentIndexChanged.connect(self.refresh_stock_ledger)
+        bar.addWidget(self.sl_prod_combo)
+
+        bar.addWidget(QLabel("From:"))
+        self.sl_from_dt = QDateEdit(QDate.currentDate().addMonths(-3))
+        self.sl_from_dt.setCalendarPopup(True)
+        self.sl_from_dt.setDisplayFormat("yyyy-MM-dd")
+        bar.addWidget(self.sl_from_dt)
+
+        bar.addWidget(QLabel("To:"))
+        self.sl_to_dt = QDateEdit(QDate.currentDate())
+        self.sl_to_dt.setCalendarPopup(True)
+        self.sl_to_dt.setDisplayFormat("yyyy-MM-dd")
+        bar.addWidget(self.sl_to_dt)
+
+        btn_go = QPushButton("Load Ledger")
+        btn_go.setProperty("class", "btn-primary")
+        btn_go.clicked.connect(self.refresh_stock_ledger)
+        bar.addWidget(btn_go)
+        bar.addStretch()
+
+        self.sl_summary_lbl = QLabel("Movements: 0 | Current Stock Value: ₹0.00")
+        self.sl_summary_lbl.setStyleSheet("font-weight: 700; color: #0f766e;")
+        bar.addWidget(self.sl_summary_lbl)
+        layout.addLayout(bar)
+
+        self.stock_ledger_table = QTableWidget(0, 8)
+        self.stock_ledger_table.setHorizontalHeaderLabels([
+            "Date", "Type", "Ref #", "Product", "In (+)", "Out (-)", "Rate (₹)", "Running Qty"
+        ])
+        self.stock_ledger_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.stock_ledger_table.verticalHeader().setVisible(False)
+        self.stock_ledger_table.setAlternatingRowColors(True)
+        self.stock_ledger_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        layout.addWidget(self.stock_ledger_table, 1)
+
+    def refresh_stock_ledger(self):
+        if not hasattr(self, "stock_ledger_table"):
+            return
+        session = Session()
+        try:
+            prev_pid = self.sl_prod_combo.currentData()
+            self.sl_prod_combo.blockSignals(True)
+            self.sl_prod_combo.clear()
+            self.sl_prod_combo.addItem("-- All Products --", None)
+            products = session.query(Product).order_by(Product.name).all()
+            prod_map = {}
+            for p in products:
+                prod_map[p.id] = p
+                self.sl_prod_combo.addItem(f"{p.name} ({p.product_code or p.id})", p.id)
+            if prev_pid is not None:
+                idx = self.sl_prod_combo.findData(prev_pid)
+                if idx >= 0:
+                    self.sl_prod_combo.setCurrentIndex(idx)
+            self.sl_prod_combo.blockSignals(False)
+
+            sel_pid = self.sl_prod_combo.currentData()
+            f_dt = self.sl_from_dt.date().toPython()
+            t_dt = self.sl_to_dt.date().toPython()
+
+            movements = []
+
+            def _add_mv(dt, mtype, ref, pid, qty_in, qty_out, rate):
+                if not pid or (sel_pid is not None and pid != sel_pid):
+                    return
+                if dt is None:
+                    return
+                d_val = dt.date() if isinstance(dt, datetime.datetime) else dt
+                movements.append({
+                    "date": d_val, "type": mtype, "ref": ref or "-",
+                    "pid": pid, "in": float(qty_in or 0.0),
+                    "out": float(qty_out or 0.0), "rate": float(rate or 0.0),
+                })
+
+            for m in session.query(ExistingStockMaster).options(joinedload(ExistingStockMaster.items)).all():
+                for it in (m.items or []):
+                    q = it.base_qty if it.base_qty is not None else it.qty
+                    _add_mv(m.date, "Opening/Existing Stock", m.entry_number, it.product_id, q, 0.0, it.rate)
+
+            for m in session.query(PurchaseMaster).options(joinedload(PurchaseMaster.items)).all():
+                for it in (m.items or []):
+                    q = it.base_qty if it.base_qty is not None else it.qty
+                    _add_mv(m.date, "Purchase Inward", m.invoice_number, it.product_id, q, 0.0, it.rate)
+
+            for m in session.query(PurchaseReturnMaster).options(joinedload(PurchaseReturnMaster.items)).all():
+                for it in (m.items or []):
+                    q = it.base_qty if it.base_qty is not None else it.qty
+                    _add_mv(m.date, "Purchase Return Out", m.return_number, it.product_id, 0.0, q, it.rate)
+
+            for m in session.query(SalesMaster).options(joinedload(SalesMaster.items)).all():
+                for it in (m.items or []):
+                    q = it.base_qty if it.base_qty is not None else it.qty
+                    _add_mv(m.date, "Sales Outward", m.invoice_number, it.product_id, 0.0, q, it.rate)
+
+            for m in session.query(SalesReturnMaster).options(joinedload(SalesReturnMaster.items)).all():
+                for it in (m.items or []):
+                    q = it.base_qty if it.base_qty is not None else it.qty
+                    _add_mv(m.date, "Sales Return In", m.return_number, it.product_id, q, 0.0, it.rate)
+
+            for m in session.query(StockAdjustment).options(joinedload(StockAdjustment.items)).all():
+                for it in (m.items or []):
+                    dq = float(it.delta_qty or 0.0)
+                    _add_mv(m.date, f"Audit ({m.reason})", m.adjustment_number, it.product_id, dq if dq > 0 else 0.0, -dq if dq < 0 else 0.0, it.rate)
+
+            for m in session.query(ServiceJob).options(joinedload(ServiceJob.parts)).all():
+                for it in (m.parts or []):
+                    if it.product_id:
+                        _add_mv(m.created_at, "Service Part Used", m.job_number, it.product_id, 0.0, it.qty, it.cost)
+
+            for m in session.query(GodownTransfer).options(joinedload(GodownTransfer.items)).all():
+                for it in (m.items or []):
+                    q = it.base_qty if it.base_qty is not None else it.qty
+                    _add_mv(m.date, f"Godown Xfer ({m.from_name}->{m.to_name})", m.transfer_number, it.product_id, 0.0, 0.0, 0.0)
+
+            movements.sort(key=lambda x: x["date"])
+
+            running = {}
+            display_rows = []
+            for mv in movements:
+                pid = mv["pid"]
+                running[pid] = running.get(pid, 0.0) + mv["in"] - mv["out"]
+                if f_dt <= mv["date"] <= t_dt:
+                    p_obj = prod_map.get(pid)
+                    p_name = p_obj.name if p_obj else f"Product #{pid}"
+                    display_rows.append((mv, p_name, running[pid]))
+
+            display_rows.reverse()
+            self.stock_ledger_table.setRowCount(len(display_rows))
+            for i, (mv, p_name, run_q) in enumerate(display_rows):
+                self.stock_ledger_table.setItem(i, 0, QTableWidgetItem(mv["date"].strftime("%Y-%m-%d")))
+                self.stock_ledger_table.setItem(i, 1, QTableWidgetItem(mv["type"]))
+                self.stock_ledger_table.setItem(i, 2, QTableWidgetItem(mv["ref"]))
+                self.stock_ledger_table.setItem(i, 3, QTableWidgetItem(p_name))
+                in_it = QTableWidgetItem(f"+{mv['in']:.2f}" if mv["in"] else "-")
+                in_it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if mv["in"]:
+                    in_it.setForeground(QColor("#15803d"))
+                out_it = QTableWidgetItem(f"-{mv['out']:.2f}" if mv["out"] else "-")
+                out_it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if mv["out"]:
+                    out_it.setForeground(QColor("#dc2626"))
+                r_it = QTableWidgetItem(format_inr(mv["rate"]) if mv["rate"] else "-")
+                r_it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                bal_it = QTableWidgetItem(f"{run_q:.2f}")
+                bal_it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.stock_ledger_table.setItem(i, 4, in_it)
+                self.stock_ledger_table.setItem(i, 5, out_it)
+                self.stock_ledger_table.setItem(i, 6, r_it)
+                self.stock_ledger_table.setItem(i, 7, bal_it)
+
+            if sel_pid is not None and sel_pid in prod_map:
+                p_o = prod_map[sel_pid]
+                val = max(p_o.stock_qty or 0.0, 0.0) * (p_o.cost_price or 0.0)
+            else:
+                val = sum(max(p.stock_qty or 0.0, 0.0) * (p.cost_price or 0.0) for p in products)
+            self.sl_summary_lbl.setText(f"Movements: {len(display_rows)} | Stock Valuation: ₹{format_inr(val)}")
         finally:
             session.close()
 

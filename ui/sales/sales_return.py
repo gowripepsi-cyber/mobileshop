@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
                              QDialog, QDialogButtonBox)
 from PySide6.QtCore import Qt, QDate, QTimer
 from utils.formatters import format_inr, calculate_gst_inclusive_line
+from utils.pdf_generator import generate_sales_return_pdf
 from database import Session, Setting, generate_next_sales_return_number, adjust_godown_stock, get_default_godown
 from models import Customer, Product, BankAccount, SalesMaster, SalesItem, CashTransaction, BankTransaction, Category, SalesReturnMaster, SalesReturnItem
 from utils.ui_helpers import enable_quick_add_auto_select, AutoClearSearchableComboBox, setup_wide_completer
@@ -230,11 +231,12 @@ class SalesReturnEntryWidget(QWidget):
         item_row.addWidget(f_pcode)
 
         # 4. Quantity
-        self.qty_input = QSpinBox()
-        self.qty_input.setRange(1, 100000)
-        self.qty_input.setValue(1)
+        self.qty_input = QDoubleSpinBox()
+        self.qty_input.setDecimals(2)
+        self.qty_input.setRange(0.01, 100000.0)
+        self.qty_input.setValue(1.0)
         self.qty_input.setStyleSheet(input_style)
-        f_pqty = make_field("Quantity", self.qty_input, width=70)
+        f_pqty = make_field("Quantity", self.qty_input, width=75)
         item_row.addWidget(f_pqty)
 
         # 5. Rate (₹)
@@ -410,8 +412,19 @@ class SalesReturnEntryWidget(QWidget):
             if not sale:
                 return
 
+            prior_ret_qty = {}
+            for pr in session.query(SalesReturnMaster).filter_by(sales_id=inv_id).all():
+                for pi in pr.items:
+                    prior_ret_qty[pi.product_id] = prior_ret_qty.get(pi.product_id, 0.0) + float(pi.qty or 0.0)
+
             self.return_items.clear()
             for item in sale.items:
+                already_ret = prior_ret_qty.get(item.product_id, 0.0)
+                rem_qty = round(float(item.qty or 0.0) - already_ret, 4)
+                if rem_qty <= 0:
+                    continue
+                prior_ret_qty[item.product_id] = max(0.0, already_ret - float(item.qty or 0.0))
+
                 if item.product:
                     p_id = item.product.id
                     p_code = item.product.product_code or "-"
@@ -422,7 +435,7 @@ class SalesReturnEntryWidget(QWidget):
                     p_code = "-"
                     p_name = f"Product #{item.product_id}"
 
-                # Calculate effective GST-inclusive rate per item (works for both new inclusive & legacy exclusive rows)
+                # Calculate effective GST-inclusive rate per item
                 item_discount = getattr(item, 'discount', 0.0) or 0.0
                 item_tax = getattr(item, 'tax_amount', 0.0) or 0.0
                 item_taxable = getattr(item, 'taxable_value', 0.0) or 0.0
@@ -438,11 +451,11 @@ class SalesReturnEntryWidget(QWidget):
                 self.return_items.append({
                     "product_id": p_id,
                     "product_code": p_code,
-                    "serial_no": getattr(item, 'serial_no', '') or (p_code if p_code != "-" else ""),
+                    "serial_no": getattr(item, 'serial_no', '') or "",
                     "hsn_code": getattr(item, 'hsn_code', '') or (item.product.hsn_code if item.product else '') or "",
                     "name": p_name,
-                    "qty": item.qty,
-                    "max_qty": item.qty,
+                    "qty": rem_qty,
+                    "max_qty": rem_qty,
                     "rate": effective_rate,
                     "unit": getattr(item, 'unit', 'Pcs') or 'Pcs',
                     "gst_rate": g_rate,
@@ -686,17 +699,18 @@ class SalesReturnEntryWidget(QWidget):
             qty_layout.setContentsMargins(0, 0, 0, 0)
             qty_layout.setSpacing(0)
             qty_layout.setAlignment(Qt.AlignCenter)
-            qty_spin = QSpinBox()
-            max_q = item.get("max_qty", 99999) or 99999
-            qty_spin.setRange(1, max_q)
-            qty_spin.setValue(item["qty"])
+            qty_spin = QDoubleSpinBox()
+            qty_spin.setDecimals(2)
+            max_q = float(item.get("max_qty", 99999) or 99999)
+            qty_spin.setRange(0.01, max_q)
+            qty_spin.setValue(float(item["qty"]))
             qty_spin.setFixedSize(76, 28)
             qty_spin.setAlignment(Qt.AlignCenter)
             qty_spin.setStyleSheet(
-                "QSpinBox { background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 6px; "
+                "QDoubleSpinBox { background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 6px; "
                 "padding: 0px 4px !important; min-height: 28px !important; max-height: 28px !important; height: 28px !important; "
                 "font-size: 13px; font-weight: bold; color: #0f172a; margin: 0px !important; } "
-                "QSpinBox:focus { border: 1.5px solid #f59e0b; background-color: #fffbeb; }"
+                "QDoubleSpinBox:focus { border: 1.5px solid #f59e0b; background-color: #fffbeb; }"
             )
             qty_spin.valueChanged.connect(lambda val, idx=i: self.on_item_qty_changed(idx, val))
             qty_layout.addWidget(qty_spin)
@@ -833,6 +847,9 @@ class SalesReturnEntryWidget(QWidget):
             # If bank transaction, check bank balance for paying refund
             if pay_mode == "Bank" and refund > 0:
                 bank = session.query(BankAccount).get(bank_id)
+                if not bank:
+                    QMessageBox.warning(self, "Bank Required", "Please select a valid Bank Account.")
+                    return
                 if bank.balance < refund:
                     QMessageBox.warning(self, "Insufficient Funds", f"Insufficient bank balance to refund. Current: ₹{bank.balance:.2f}")
                     return
@@ -897,7 +914,7 @@ class SalesReturnEntryWidget(QWidget):
                 if sn_val:
                     from models import ProductSerial
                     for raw_sn in [s.strip() for s in str(sn_val).replace(";", ",").split(",") if s.strip()]:
-                        ps = session.query(ProductSerial).filter_by(serial_no=raw_sn).first()
+                        ps = session.query(ProductSerial).filter_by(product_id=item["product_id"], serial_no=raw_sn).first()
                         if ps:
                             ps.status = "InStock"
                             ps.sales_id = None
@@ -918,9 +935,14 @@ class SalesReturnEntryWidget(QWidget):
                     "total": calc["total"]
                 })
 
-            # Update customer balance (reduces debt)
+            # Update customer balance & linked SalesMaster balance_receivable
             customer = session.query(Customer).get(cust_id)
-            customer.outstanding_balance -= adj
+            if customer:
+                customer.outstanding_balance -= adj
+            if sales_master_id and adj > 0:
+                orig_sm_bal = session.query(SalesMaster).get(sales_master_id)
+                if orig_sm_bal:
+                    orig_sm_bal.balance_receivable = max(0.0, round(float(orig_sm_bal.balance_receivable or 0.0) - adj, 2))
 
             # Record ledger details if refund paid
             if refund > 0:
@@ -974,10 +996,13 @@ class SalesReturnEntryWidget(QWidget):
             session.commit()
 
             # Generate PDF Credit Note
-            s_name = session.query(Setting).filter_by(key='shop_name').first().value
-            s_contact = session.query(Setting).filter_by(key='shop_contact').first().value
-            s_address = session.query(Setting).filter_by(key='shop_address').first().value
-            s_gst = session.query(Setting).filter_by(key='shop_gst').first().value
+            def _sget(k, d="N/A"):
+                r = session.query(Setting).filter_by(key=k).first()
+                return r.value if r and r.value is not None else d
+            s_name = _sget('shop_name', 'Shop')
+            s_contact = _sget('shop_contact')
+            s_address = _sget('shop_address')
+            s_gst = _sget('shop_gst')
 
             ref_invoice_num = None
             if sales_master_id:
@@ -993,9 +1018,9 @@ class SalesReturnEntryWidget(QWidget):
                 "return_number": return_no,
                 "date": ret_date.strftime("%Y-%m-%d"),
                 "invoice_number": ref_invoice_num,
-                "customer_name": customer.name,
-                "customer_mobile": customer.mobile,
-                "customer_address": customer.address,
+                "customer_name": customer.name if customer else "Walk-in Customer",
+                "customer_mobile": customer.mobile if customer else "N/A",
+                "customer_address": customer.address if customer else "N/A",
                 "items": pdf_items,
                 "taxable_amount": round(ret_taxable_sum, 2),
                 "total_gst": round(ret_gst_sum, 2),
@@ -1365,13 +1390,14 @@ class SalesReturnHistoryWidget(QWidget):
             # Revert stock additions
             for item in ret.items:
                 prod = session.query(Product).get(item.product_id)
+                sn_val = getattr(item, 'serial_no', None)
                 if sn_val:
                     from models import ProductSerial
                     for raw_sn in [s.strip() for s in str(sn_val).replace(";", ",").split(",") if s.strip()]:
-                        ps = session.query(ProductSerial).filter_by(serial_no=raw_sn).first()
+                        ps = session.query(ProductSerial).filter_by(product_id=item.product_id, serial_no=raw_sn).first()
                         if ps:
-                            ps.status = "InStock"
-                            ps.sales_id = None
+                            ps.status = "Sold" if ret.sales_id else "InStock"
+                            ps.sales_id = ret.sales_id
 
                 if prod:
                     b_qty = item.base_qty if item.base_qty is not None else item.qty
@@ -1379,10 +1405,14 @@ class SalesReturnHistoryWidget(QWidget):
                     if ret.godown_id:
                         adjust_godown_stock(session, ret.godown_id, item.product_id, -b_qty)
 
-            # Revert customer outstanding balance deduction
+            # Revert customer outstanding balance & linked invoice balance_receivable
             customer = session.query(Customer).get(ret.customer_id)
             if customer:
                 customer.outstanding_balance += ret.balance_deducted
+            if ret.sales_id and ret.balance_deducted:
+                orig_sm = session.query(SalesMaster).get(ret.sales_id)
+                if orig_sm:
+                    orig_sm.balance_receivable = round(float(orig_sm.balance_receivable or 0.0) + float(ret.balance_deducted or 0.0), 2)
 
             # Delete refund transactions
             cash_txs = session.query(CashTransaction).filter_by(source_type='sales_return', source_id=ret.id).all()

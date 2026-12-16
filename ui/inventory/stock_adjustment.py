@@ -7,15 +7,17 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QHeaderView, QTabWidget, QMessageBox, QFrame
 )
 from PySide6.QtCore import Qt, QDate
+from PySide6.QtGui import QColor
 from sqlalchemy.orm import joinedload
 
 from database import (
     Session, generate_next_adjustment_number, validate_period_open,
     record_audit_log, get_location_stock, adjust_godown_stock
 )
-from models import StockAdjustment, StockAdjustmentItem, Product, ProductSerial, Godown
+from models import StockAdjustment, StockAdjustmentItem, Product, ProductSerial, ProductBatch, Godown
 from utils.formatters import format_inr
 from utils.accounting import post_stock_adjustment_voucher
+from utils.permissions import has_permission
 
 
 class StockAdjustmentView(QWidget):
@@ -41,13 +43,16 @@ class StockAdjustmentView(QWidget):
         self.audit_tab = QWidget()
         self.history_tab = QWidget()
         self.serials_tab = QWidget()
+        self.batches_tab = QWidget()
         self.setup_audit_tab()
         self.setup_history_tab()
         self.setup_serials_tab()
+        self.setup_batches_tab()
 
         self.tabs.addTab(self.audit_tab, "New Stock Adjustment")
         self.tabs.addTab(self.history_tab, "Adjustment History")
         self.tabs.addTab(self.serials_tab, "Serial / IMEI Pool")
+        self.tabs.addTab(self.batches_tab, "Batch && Expiry Tracker")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -122,11 +127,11 @@ class StockAdjustmentView(QWidget):
         clear_btn = QPushButton("Clear")
         clear_btn.setProperty("class", "btn-secondary")
         clear_btn.clicked.connect(self.clear_form)
-        save_btn = QPushButton("Post Stock Adjustment")
-        save_btn.setProperty("class", "btn-success")
-        save_btn.clicked.connect(self.save_adjustment)
+        self.save_btn = QPushButton("Post Stock Adjustment")
+        self.save_btn.setProperty("class", "btn-success")
+        self.save_btn.clicked.connect(self.save_adjustment)
         bot.addWidget(clear_btn)
-        bot.addWidget(save_btn)
+        bot.addWidget(self.save_btn)
         layout.addLayout(bot)
 
     def setup_history_tab(self):
@@ -171,6 +176,177 @@ class StockAdjustmentView(QWidget):
             self.load_history()
         elif idx == 2:
             self.load_serials()
+        elif idx == 3:
+            self.load_batches()
+
+    def setup_batches_tab(self):
+        layout = QVBoxLayout(self.batches_tab)
+        layout.setSpacing(10)
+
+        # Add New Batch Bar
+        add_card = QFrame()
+        add_card.setProperty("class", "CardFrame")
+        ab = QHBoxLayout(add_card)
+        ab.setSpacing(6)
+        self.batch_prod_combo = QComboBox()
+        self.batch_prod_combo.setEditable(True)
+        self.batch_no_input = QLineEdit()
+        self.batch_no_input.setPlaceholderText("Batch #")
+        self.batch_no_input.setFixedWidth(110)
+        self.batch_exp_input = QDateEdit(QDate.currentDate().addMonths(6))
+        self.batch_exp_input.setCalendarPopup(True)
+        self.batch_exp_input.setDisplayFormat("yyyy-MM-dd")
+        self.batch_qty_input = QDoubleSpinBox()
+        self.batch_qty_input.setRange(0.01, 999999)
+        self.batch_qty_input.setValue(1.0)
+        self.batch_cost_input = QDoubleSpinBox()
+        self.batch_cost_input.setRange(0, 9999999)
+        self.batch_cost_input.setDecimals(2)
+        btn_add_b = QPushButton("+ Add Batch")
+        btn_add_b.setProperty("class", "btn-success")
+        btn_add_b.clicked.connect(self.add_batch)
+
+        ab.addWidget(QLabel("Product:"))
+        ab.addWidget(self.batch_prod_combo, 2)
+        ab.addWidget(QLabel("Batch:"))
+        ab.addWidget(self.batch_no_input)
+        ab.addWidget(QLabel("Expiry:"))
+        ab.addWidget(self.batch_exp_input)
+        ab.addWidget(QLabel("Qty:"))
+        ab.addWidget(self.batch_qty_input)
+        ab.addWidget(QLabel("Cost:"))
+        ab.addWidget(self.batch_cost_input)
+        ab.addWidget(btn_add_b)
+        layout.addWidget(add_card)
+
+        # Filter Bar
+        fb = QHBoxLayout()
+        self.batch_search = QLineEdit()
+        self.batch_search.setPlaceholderText("Search batch number or product...")
+        self.batch_search.textChanged.connect(self.load_batches)
+        self.batch_filter_cb = QComboBox()
+        self.batch_filter_cb.addItems(["All Batches", "Expiring <=30 Days", "Expired Only"])
+        self.batch_filter_cb.currentIndexChanged.connect(self.load_batches)
+        self.batch_alert_lbl = QLabel("Expiring/Expired: 0")
+        self.batch_alert_lbl.setStyleSheet("font-weight: 700; color: #dc2626;")
+        fb.addWidget(self.batch_search, 1)
+        fb.addWidget(self.batch_filter_cb)
+        fb.addWidget(self.batch_alert_lbl)
+        layout.addLayout(fb)
+
+        self.batches_table = QTableWidget(0, 8)
+        self.batches_table.setHorizontalHeaderLabels([
+            "Batch #", "Product", "Godown", "Expiry Date", "Status", "Qty", "Unit Cost (₹)", "Action"
+        ])
+        self.batches_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.batches_table.verticalHeader().setVisible(False)
+        layout.addWidget(self.batches_table, 1)
+
+    def _check_perm(self, action):
+        mw = self.window()
+        udata = getattr(mw, "user_data", None)
+        if udata and not has_permission(udata, "stock_adjustment", action):
+            QMessageBox.warning(self, "Access Denied", f"You do not have permission to {action} Stock Audit/Batches.")
+            return False
+        return True
+
+    def add_batch(self):
+        if not self._check_perm("add"):
+            return
+        pid = self.batch_prod_combo.currentData()
+        bno = self.batch_no_input.text().strip()
+        if not pid or not bno:
+            QMessageBox.warning(self, "Validation", "Product and Batch # are required.")
+            return
+        session = Session()
+        try:
+            pb = ProductBatch(
+                product_id=pid,
+                batch_no=bno,
+                expiry_date=self.batch_exp_input.date().toPython(),
+                godown_id=self.godown_combo.currentData() if hasattr(self, "godown_combo") else None,
+                qty=float(self.batch_qty_input.value()),
+                unit_cost=float(self.batch_cost_input.value()),
+            )
+            session.add(pb)
+            session.flush()
+            record_audit_log(session, "CREATE_BATCH", "ProductBatch", entity_id=pb.id, summary=f"Batch {bno} (Qty {pb.qty})")
+            session.commit()
+            self.batch_no_input.clear()
+            self.load_batches()
+        except Exception as e:
+            session.rollback()
+            QMessageBox.critical(self, "Error", f"Failed to add batch: {e}")
+        finally:
+            session.close()
+
+    def load_batches(self):
+        if not hasattr(self, "batches_table"):
+            return
+        q_txt = self.batch_search.text().strip().lower()
+        mode = self.batch_filter_cb.currentText()
+        today = datetime.date.today()
+        soon = today + datetime.timedelta(days=30)
+        session = Session()
+        try:
+            batches = session.query(ProductBatch).options(
+                joinedload(ProductBatch.product), joinedload(ProductBatch.godown)
+            ).order_by(ProductBatch.expiry_date.asc(), ProductBatch.id.desc()).all()
+
+            alert_cnt = 0
+            filtered = []
+            for b in batches:
+                exp = b.expiry_date
+                is_exp = bool(exp and exp < today)
+                is_soon = bool(exp and today <= exp <= soon)
+                if is_exp or is_soon:
+                    alert_cnt += 1
+                if mode == "Expired Only" and not is_exp:
+                    continue
+                if mode == "Expiring <=30 Days" and not (is_exp or is_soon):
+                    continue
+                if q_txt:
+                    pname = b.product.name.lower() if b.product else ""
+                    if q_txt not in (b.batch_no or "").lower() and q_txt not in pname:
+                        continue
+                filtered.append((b, is_exp, is_soon))
+
+            self.batch_alert_lbl.setText(f"Expiring/Expired: {alert_cnt}")
+            self.batches_table.setRowCount(len(filtered))
+            for i, (b, is_exp, is_soon) in enumerate(filtered):
+                st_txt = "EXPIRED" if is_exp else ("EXPIRING SOON" if is_soon else "OK")
+                st_col = "#dc2626" if is_exp else ("#b45309" if is_soon else "#15803d")
+                self.batches_table.setItem(i, 0, QTableWidgetItem(b.batch_no))
+                self.batches_table.setItem(i, 1, QTableWidgetItem(b.product.name if b.product else "-"))
+                self.batches_table.setItem(i, 2, QTableWidgetItem(b.godown.name if b.godown else "Main Shop"))
+                self.batches_table.setItem(i, 3, QTableWidgetItem(b.expiry_date.strftime("%Y-%m-%d") if b.expiry_date else "No Expiry"))
+                st_it = QTableWidgetItem(st_txt)
+                st_it.setForeground(QColor(st_col))
+                self.batches_table.setItem(i, 4, st_it)
+                self.batches_table.setItem(i, 5, QTableWidgetItem(f"{float(b.qty or 0.0):g}"))
+                self.batches_table.setItem(i, 6, QTableWidgetItem(format_inr(b.unit_cost)))
+
+                btn_del = QPushButton("Delete")
+                btn_del.setProperty("class", "btn-danger")
+                btn_del.clicked.connect(lambda _=False, bid=b.id: self.delete_batch(bid))
+                self.batches_table.setCellWidget(i, 7, btn_del)
+        finally:
+            session.close()
+
+    def delete_batch(self, bid):
+        if not self._check_perm("add"):
+            return
+        session = Session()
+        try:
+            pb = session.query(ProductBatch).get(bid)
+            if pb:
+                bno = pb.batch_no
+                session.delete(pb)
+                record_audit_log(session, "DELETE_BATCH", "ProductBatch", entity_id=bid, summary=f"Deleted batch {bno}")
+                session.commit()
+                self.load_batches()
+        finally:
+            session.close()
 
     def refresh_data(self):
         session = Session()
@@ -186,11 +362,18 @@ class StockAdjustmentView(QWidget):
 
             self.product_combo.blockSignals(True)
             self.product_combo.clear()
+            if hasattr(self, "batch_prod_combo"):
+                self.batch_prod_combo.blockSignals(True)
+                self.batch_prod_combo.clear()
             self.products_cache = {}
             for p in session.query(Product).order_by(Product.name).all():
                 self.products_cache[p.id] = p
                 self.product_combo.addItem(f"{p.name} ({p.brand or '-'})", p.id)
+                if hasattr(self, "batch_prod_combo"):
+                    self.batch_prod_combo.addItem(f"{p.name} ({p.brand or '-'})", p.id)
             self.product_combo.blockSignals(False)
+            if hasattr(self, "batch_prod_combo"):
+                self.batch_prod_combo.blockSignals(False)
             self._on_product_changed()
         finally:
             session.close()
@@ -255,6 +438,8 @@ class StockAdjustmentView(QWidget):
         self.refresh_data()
 
     def save_adjustment(self):
+        if not self._check_perm("add"):
+            return
         adj_no = self.adj_no_input.text().strip()
         if not adj_no or not self.adj_items:
             QMessageBox.warning(self, "Validation", "Adjustment No and at least one line are required.")
@@ -355,6 +540,8 @@ class StockAdjustmentView(QWidget):
             session.close()
 
     def _update_selected_serial(self, new_status):
+        if not self._check_perm("add"):
+            return
         row = self.serials_table.currentRow()
         if row < 0:
             return
