@@ -1128,52 +1128,25 @@ class ExpensesView(QWidget):
             return
 
         try:
-            import openpyxl
-            from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            ws.title = "Expenses"
-
-            # Header info
-            session = Session()
-            shop_setting = session.query(Setting).filter_by(key='shop_name').first()
-            shop_name = shop_setting.value if shop_setting else "SUN COMPUTERS"
-            session.close()
-
-            ws.append([shop_name])
-            ws.append([f"Expenses Report - Generated on {datetime.date.today().strftime('%d-%m-%Y')}"])
-            ws.append([])
+            from utils.excel_utils import write_xlsx
+            if not file_path.lower().endswith(".xlsx"):
+                file_path += ".xlsx"
 
             headers = ["Voucher #", "Date", "Category", "Paid To", "Mode", "Bank", "Amount (INR)", "Ref / Bill #", "Description"]
-            ws.append(headers)
-
-            for col in range(1, len(headers) + 1):
-                cell = ws.cell(row=4, column=col)
-                cell.font = Font(bold=True, color="FFFFFF")
-                cell.fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
-                cell.alignment = Alignment(horizontal="center")
-
+            rows = []
             total_sum = 0.0
-            row_idx = 5
             for exp in self.current_expenses:
                 cat_name = exp.category.name if exp.category else "-"
                 bank_name = exp.bank_account.bank_name if exp.bank_account else "-"
                 pdate = exp.date.strftime("%Y-%m-%d") if exp.date else "-"
-                ws.append([
+                rows.append([
                     exp.voucher_number, pdate, cat_name, exp.payee or "-",
                     exp.payment_mode, bank_name, exp.amount, exp.reference_no or "-", exp.description or "-"
                 ])
-                total_sum += exp.amount
-                row_idx += 1
+                total_sum += float(exp.amount or 0.0)
 
-            # Total row
-            ws.append(["TOTAL", "", "", "", "", "", total_sum, "", ""])
-            tot_row = ws[row_idx]
-            for c in tot_row:
-                c.font = Font(bold=True)
-
-            wb.save(file_path)
+            rows.append(["TOTAL", "", "", "", "", "", round(total_sum, 2), "", ""])
+            write_xlsx(file_path, [("Expenses", headers, rows)])
             QMessageBox.information(self, "Export Successful", f"Expenses report saved to:\n{file_path}")
             try:
                 os.startfile(file_path)

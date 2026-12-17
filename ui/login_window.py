@@ -1,4 +1,8 @@
+import base64
+import ctypes
+import ctypes.wintypes as wintypes
 import datetime
+import sys
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, 
                              QMessageBox, QCheckBox, QFrame, QGraphicsDropShadowEffect, QComboBox)
 from PySide6.QtCore import Qt, QTimer, QEvent
@@ -10,6 +14,48 @@ from database import (
     set_current_user, record_audit_log
 )
 from utils.ui_helpers import setup_password_toggle
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _protect_secret(secret: str) -> str:
+    """Encrypt secret for local persistence using Windows DPAPI (no plaintext storage)."""
+    if not secret:
+        return ""
+    raw = secret.encode("utf-8")
+    if sys.platform == "win32":
+        blob_in = _DATA_BLOB(len(raw), ctypes.create_string_buffer(raw, len(raw)))
+        blob_out = _DATA_BLOB()
+        if ctypes.windll.crypt32.CryptProtectData(
+            ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out)
+        ):
+            try:
+                enc = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+                return "dpapi:" + base64.b64encode(enc).decode("ascii")
+            finally:
+                ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+    raise RuntimeError("Local OS credential protection unavailable.")
+
+
+def _unprotect_secret(token: str) -> str:
+    """Decrypt DPAPI-protected secret for the current Windows user."""
+    if not token or not token.startswith("dpapi:"):
+        return ""
+    enc = base64.b64decode(token[6:].encode("ascii"))
+    if sys.platform == "win32":
+        blob_in = _DATA_BLOB(len(enc), ctypes.create_string_buffer(enc, len(enc)))
+        blob_out = _DATA_BLOB()
+        if ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out)
+        ):
+            try:
+                dec = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+                return dec.decode("utf-8")
+            finally:
+                ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+    return ""
 
 class LoginWindow(QDialog):
     def __init__(self, parent=None):
@@ -318,14 +364,24 @@ class LoginWindow(QDialog):
                 user_setting = session.query(Setting).filter_by(key='remembered_username').first()
                 if user_setting and user_setting.value:
                     self.username_input.setText(user_setting.value)
-                # Scrub any legacy plaintext password stored by older versions
+
                 pass_setting = session.query(Setting).filter_by(key='remembered_password').first()
                 if pass_setting and pass_setting.value:
-                    pass_setting.value = ''
-                    session.commit()
+                    if pass_setting.value.startswith("dpapi:"):
+                        try:
+                            dec = _unprotect_secret(pass_setting.value)
+                            if dec:
+                                self.password_input.setText(dec)
+                        except Exception:
+                            pass
+                    else:
+                        # Scrub any legacy plaintext password stored by older versions
+                        pass_setting.value = ''
+                        session.commit()
 
                 if self.username_input.text():
-                    QTimer.singleShot(0, self.password_input.setFocus)
+                    target_w = self.login_btn if self.password_input.text() else self.password_input
+                    QTimer.singleShot(0, target_w.setFocus)
         except Exception as e:
             print(f"Error loading remembered credentials: {e}")
         finally:
@@ -353,8 +409,8 @@ class LoginWindow(QDialog):
                 user.last_login = datetime.datetime.now()
                 set_current_user(user.username, user.id)
 
-                # Save or clear remembered username only (never store plaintext password)
-                self._save_credentials_setting(session, username)
+                # Save DPAPI-encrypted remembered credentials or clear when unchecked
+                self._save_credentials_setting(session, username, password)
                 record_audit_log(session, "LOGIN", "User", entity_id=user.id, summary=f"User '{user.username}' signed in", username=user.username, user_id=user.id)
 
                 session.commit()
@@ -376,7 +432,7 @@ class LoginWindow(QDialog):
         finally:
             session.close()
 
-    def _save_credentials_setting(self, session, username):
+    def _save_credentials_setting(self, session, username, password=""):
         def set_val(k, v):
             s = session.query(Setting).filter_by(key=k).first()
             if not s:
@@ -388,7 +444,11 @@ class LoginWindow(QDialog):
         if self.remember_cb.isChecked():
             set_val('remember_credentials', 'true')
             set_val('remembered_username', username)
-            set_val('remembered_password', '')
+            try:
+                enc_pwd = _protect_secret(password)
+            except Exception:
+                enc_pwd = ''
+            set_val('remembered_password', enc_pwd)
         else:
             set_val('remember_credentials', 'false')
             set_val('remembered_username', '')

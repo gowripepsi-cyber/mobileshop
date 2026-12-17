@@ -466,24 +466,8 @@ class ExistingStockView(QWidget):
             prods = session.query(Product).order_by(Product.name.asc()).all()
             self.products_cache = {p.id: p for p in prods}
             self.filter_products_by_category()
-
-            # Update auto-completer (wide popup with stock and price)
-            codes = []
-            for p in prods:
-                if p.product_code:
-                    bm = getattr(p, 'brand_model', None) or getattr(p, 'brand', '') or ''
-                    if bm and bm.lower() not in p.name.lower():
-                        name_str = f"{p.name} ({bm})"
-                    else:
-                        name_str = f"{p.name}"
-
-                    stock_str = f"{float(p.stock_qty or 0.0):g} {p.unit or 'Pcs'}"
-                    cost_str = format_inr(p.purchase_price or 0.0, symbol=True)
-                    sale_str = format_inr(p.selling_price or 0.0, symbol=True)
-                    codes.append(f"{p.product_code} | {name_str} | Stock: {stock_str} | Cost: {cost_str} | Sale Price: {sale_str}")
-
-            completer = setup_wide_completer(self.product_code_input, codes, self, min_width=620)
-            completer.activated[str].connect(self.handle_product_code_entry)
+            if hasattr(self, 'product_code_input'):
+                self.product_code_input.setCompleter(None)
         except Exception as e:
             print(f"Error caching products: {e}")
         finally:
@@ -516,6 +500,11 @@ class ExistingStockView(QWidget):
             self.qty_input.setFocus()
             self.qty_input.selectAll()
             return
+        if self.product_combo.currentData():
+            self.qty_input.setFocus()
+            self.qty_input.selectAll()
+            return
+
         if " | " in code:
             code = code.split(" | ")[0].strip()
         elif " - " in code:
@@ -528,34 +517,31 @@ class ExistingStockView(QWidget):
                 break
 
         if found:
-            code_val = found.product_code or code
-            self.product_code_input.setText(code_val)
-            QTimer.singleShot(0, lambda: self.product_code_input.setText(code_val))
             # Set category
             if found.category:
                 idx = self.category_combo.findText(found.category)
                 if idx >= 0:
                     self.category_combo.setCurrentIndex(idx)
 
-            # Select product in combo
+            # Select product in combo (keep serial clear for per-item unit serial)
             idx = self.product_combo.findData(found.id)
             if idx >= 0:
                 self.product_combo.setCurrentIndex(idx)
             else:
                 self.product_combo.addItem(found.name, found.id)
                 self.product_combo.setCurrentIndex(self.product_combo.count() - 1)
+            self.product_code_input.clear()
 
             self.qty_input.setFocus()
             self.qty_input.selectAll()
         else:
-            QMessageBox.information(self, "Not Found", f"No product found with serial number '{code}'. You can select from Item Name or click '+' to add.")
+            self.product_combo.setFocus()
 
     def update_fields_on_product_change(self):
         prod_id = self.product_combo.currentData()
         if prod_id and prod_id in self.products_cache:
             prod = self.products_cache[prod_id]
-            if prod.product_code:
-                self.product_code_input.setText(prod.product_code)
+            self.product_code_input.clear()
             self.rate_input.setValue(prod.purchase_price or 0.0)
             self.selling_price_input.setValue(prod.selling_price or 0.0)
             session = Session()
@@ -1047,22 +1033,19 @@ class ExistingStockView(QWidget):
             return
 
         try:
-            import pandas as pd
-            sample_data = {
-                "Serial Number": ["PRD-1001", "PRD-1002", "PRD-1003"],
-                "Product Name": ["Samsung Galaxy A15 (Blue)", "iPhone 15 Screen Guard (2.5D)", "Type-C Fast Charging Cable 1M"],
-                "Category": ["Smartphones", "Accessories", "Cables"],
-                "Brand": ["Samsung", "Apple", "Boat"],
-                "Quantity": [10, 50, 25],
-                "Unit": ["Pcs", "Pcs", "Pcs"],
-                "Cost Price": [13500.0, 45.0, 120.0],
-                "Selling Price": [15999.0, 150.0, 299.0]
-            }
-            df = pd.DataFrame(sample_data)
-            if file_path.endswith(".csv"):
-                df.to_csv(file_path, index=False)
+            from utils.excel_utils import write_csv, write_xlsx
+            headers = ["Serial Number", "Product Name", "Category", "Brand", "Quantity", "Unit", "Cost Price", "Selling Price"]
+            sample_rows = [
+                ["PRD-1001", "Samsung Galaxy A15 (Blue)", "Smartphones", "Samsung", 10, "Pcs", 13500.0, 15999.0],
+                ["PRD-1002", "iPhone 15 Screen Guard (2.5D)", "Accessories", "Apple", 50, "Pcs", 45.0, 150.0],
+                ["PRD-1003", "Type-C Fast Charging Cable 1M", "Cables", "Boat", 25, "Pcs", 120.0, 299.0],
+            ]
+            if file_path.lower().endswith(".csv"):
+                write_csv(file_path, headers, sample_rows)
             else:
-                df.to_excel(file_path, index=False)
+                if not file_path.lower().endswith(".xlsx"):
+                    file_path += ".xlsx"
+                write_xlsx(file_path, [("Existing Stock Template", headers, sample_rows)])
 
             QMessageBox.information(
                 self, "Template Saved",
@@ -1075,21 +1058,18 @@ class ExistingStockView(QWidget):
     def import_excel_csv(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Select Excel / CSV File to Import", "",
-            "Excel / CSV Files (*.xlsx *.xls *.csv);;Excel Files (*.xlsx *.xls);;CSV Files (*.csv)"
+            "Excel / CSV Files (*.xlsx *.csv);;Excel Files (*.xlsx);;CSV Files (*.csv)"
         )
         if not file_path:
             return
 
         try:
-            import pandas as pd
-            if file_path.endswith(".csv"):
-                df = pd.read_csv(file_path)
-            else:
-                df = pd.read_excel(file_path)
+            from utils.excel_utils import read_spreadsheet_dicts
+            columns, dict_rows = read_spreadsheet_dicts(file_path)
 
             # Normalize column names
             col_map = {}
-            for col in df.columns:
+            for col in columns:
                 c_clean = str(col).strip().lower().replace("_", " ")
                 if "code" in c_clean or "serial" in c_clean:
                     col_map["code"] = col
@@ -1112,33 +1092,42 @@ class ExistingStockView(QWidget):
                 QMessageBox.warning(self, "Format Error", "The file must contain at least a 'Product Name' or 'Serial Number' column.")
                 return
 
+            def _cell_str(row_d, key, default=""):
+                if key not in col_map:
+                    return default
+                v = row_d.get(col_map[key])
+                if v is None:
+                    return default
+                s = str(v).strip()
+                return s if s else default
+
+            def _cell_num(row_d, key, default=0.0):
+                s = _cell_str(row_d, key, "")
+                if not s:
+                    return default
+                try:
+                    return float(s)
+                except Exception:
+                    return default
+
             imported_count = 0
             session = Session()
             try:
-                for _, row in df.iterrows():
-                    code = str(row[col_map["code"]]).strip() if "code" in col_map and pd.notna(row[col_map["code"]]) else ""
-                    name = str(row[col_map["name"]]).strip() if "name" in col_map and pd.notna(row[col_map["name"]]) else ""
+                for row in dict_rows:
+                    code = _cell_str(row, "code", "")
+                    name = _cell_str(row, "name", "")
                     if not name and not code:
                         continue
 
-                    category = str(row[col_map["category"]]).strip() if "category" in col_map and pd.notna(row[col_map["category"]]) else "General"
-                    brand = str(row[col_map["brand"]]).strip() if "brand" in col_map and pd.notna(row[col_map["brand"]]) else ""
-                    unit = str(row[col_map["unit"]]).strip() if "unit" in col_map and pd.notna(row[col_map["unit"]]) else "Pcs"
-
-                    try:
-                        qty = int(row[col_map["qty"]]) if "qty" in col_map and pd.notna(row[col_map["qty"]]) else 1
-                    except Exception:
+                    category = _cell_str(row, "category", "General")
+                    brand = _cell_str(row, "brand", "")
+                    unit = _cell_str(row, "unit", "Pcs")
+                    qty_val = _cell_num(row, "qty", 1.0)
+                    qty = int(qty_val) if qty_val == int(qty_val) else round(qty_val, 4)
+                    if qty <= 0:
                         qty = 1
-
-                    try:
-                        rate = float(row[col_map["rate"]]) if "rate" in col_map and pd.notna(row[col_map["rate"]]) else 0.0
-                    except Exception:
-                        rate = 0.0
-
-                    try:
-                        sell_price = float(row[col_map["selling_price"]]) if "selling_price" in col_map and pd.notna(row[col_map["selling_price"]]) else 0.0
-                    except Exception:
-                        sell_price = 0.0
+                    rate = _cell_num(row, "rate", 0.0)
+                    sell_price = _cell_num(row, "selling_price", 0.0)
 
                     # Look up product
                     prod = None

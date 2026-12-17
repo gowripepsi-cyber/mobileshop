@@ -1,5 +1,5 @@
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem, 
-                             QPushButton, QLineEdit, QLabel, QDialog, QFormLayout, QMessageBox, QHeaderView, QComboBox, QCompleter, QTabWidget, QSpinBox, QDoubleSpinBox, QGroupBox)
+                             QPushButton, QLineEdit, QLabel, QDialog, QFormLayout, QMessageBox, QHeaderView, QComboBox, QCompleter, QTabWidget, QSpinBox, QDoubleSpinBox, QGroupBox, QCheckBox)
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from database import Session, Setting, get_default_godown

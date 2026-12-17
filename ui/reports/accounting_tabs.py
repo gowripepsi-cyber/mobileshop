@@ -1277,8 +1277,10 @@ class FinancialStatementsTab(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Save Financial Statements Excel", "Financial_Statements.xlsx", "Excel Files (*.xlsx)")
         if not path:
             return
-        import pandas as pd
-        sheets = [
+        from utils.excel_utils import write_xlsx
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        tables = [
             ("Trial Balance", self.tb_table),
             ("Profit & Loss", self.pl_table),
             ("Balance Sheet", self.bs_table),
@@ -1286,10 +1288,11 @@ class FinancialStatementsTab(QWidget):
             ("Cash Flow", self.cf_table),
             ("Account Ledger", self.gl_table),
         ]
-        with pd.ExcelWriter(path, engine="xlsxwriter") as writer:
-            for name, tbl in sheets:
-                h, r = self._extract_table(tbl)
-                pd.DataFrame(r, columns=h).to_excel(writer, sheet_name=name[:31], index=False)
+        sheets = []
+        for name, tbl in tables:
+            h, r = self._extract_table(tbl)
+            sheets.append((name[:31], h, r))
+        write_xlsx(path, sheets)
         QMessageBox.information(self, "Exported", f"Excel saved to:\n{path}")
 
 

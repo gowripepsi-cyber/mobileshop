@@ -664,33 +664,9 @@ class PurchaseView(QWidget):
         self.update_product_code_completer()
 
     def update_product_code_completer(self):
-        if not hasattr(self, 'products_cache') or not self.products_cache:
-            return
-        session = Session()
-        try:
-            from database import get_location_stock
-            sel_godown_id = self.godown_combo.currentData() if hasattr(self, 'godown_combo') else None
-            codes = []
-            for p in self.products_cache.values():
-                if p.product_code:
-                    bm = getattr(p, 'brand_model', None) or getattr(p, 'brand', '') or ''
-                    if bm and bm.lower() not in p.name.lower():
-                        name_str = f"{p.name} ({bm})"
-                    else:
-                        name_str = f"{p.name}"
-
-                    loc_stock = get_location_stock(session, sel_godown_id, p.id)
-                    stock_str = f"{float(loc_stock or 0.0):g} {p.unit or 'Pcs'}"
-                    cost_str = format_inr(p.purchase_price or 0.0, symbol=True)
-                    sale_str = format_inr(p.selling_price or 0.0, symbol=True)
-                    codes.append(f"{p.product_code} | {name_str} | Stock: {stock_str} | Cost: {cost_str} | Sale Price: {sale_str}")
-
-            completer = setup_wide_completer(self.product_code_input, codes, self, min_width=620)
-            completer.activated[str].connect(self.handle_product_code_entry)
-        except Exception as e:
-            print(f"Error updating purchase product completer: {e}")
-        finally:
-            session.close()
+        # Serial Number varies per purchase/unit and is distinct from Product.product_code
+        if hasattr(self, 'product_code_input'):
+            self.product_code_input.setCompleter(None)
 
     def check_product_match(self):
         text = self.product_combo.currentText().strip()
@@ -925,9 +901,8 @@ class PurchaseView(QWidget):
                 self.brand_input.setText(prod.brand if prod.brand else "")
             if hasattr(self, 'model_input'):
                 self.model_input.setText(prod.model if prod.model else "")
-            # Sync product code input for visual feedback
-            if prod.product_code:
-                self.product_code_input.setText(prod.product_code)
+            # Serial Number varies per purchase/unit: do not overwrite with master Product Code
+            self.product_code_input.clear()
 
             # Available units for this product (Main unit, and sub-unit if configured)
             session = Session()
@@ -1016,28 +991,28 @@ class PurchaseView(QWidget):
             self.qty_input.setFocus()
             self.qty_input.selectAll()
             return
-        code = text
-        if " | " in text:
-            code = text.split(" | ")[0].strip()
-        elif " - " in text:
-            code = text.split(" - ")[0].strip()
-            
+
+        # If product is already chosen, treat the input purely as this purchase unit's serial number
+        if self.product_combo.currentData():
+            self.qty_input.setFocus()
+            self.qty_input.selectAll()
+            return
+
+        code = text.split(" | ")[0].strip() if " | " in text else text
         found_product = None
         for p in self.products_cache.values():
-            if p.product_code and p.product_code.strip() == code:
+            p_code = (p.product_code or "").strip()
+            p_bar = (getattr(p, "barcode", "") or "").strip()
+            if p_code == code or (p_bar and p_bar == code):
                 found_product = p
                 break
         if found_product:
-            code_val = found_product.product_code or ""
-            self.product_code_input.setText(code_val)
-            QTimer.singleShot(0, lambda: self.product_code_input.setText(code_val))
             self.product_combo.select_product_id(found_product.id)
+            self.product_code_input.clear()
             self.qty_input.setFocus()
             self.qty_input.selectAll()
         else:
-            QMessageBox.warning(self, "Serial Number Not Found", f"Serial Number '{code}' Not Found.")
-            self.product_code_input.selectAll()
-            self.product_code_input.setFocus()
+            self.product_combo.setFocus()
 
     def on_gst_checkbox_changed(self):
         self.apply_gst_visibility()

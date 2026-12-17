@@ -883,22 +883,20 @@ class ReportsView(QWidget):
                         "Net Profit (INR)": row["net_profit"]
                     })
                 
-                summary_data = {
-                    "Metric": [
-                        "Total Purchase Value", "Total Sales Value", "Total Gross Profit", 
-                        "Total Interest Cost", "Total Net Profit", "Average Days in Stock"
-                    ],
-                    "Value": [
-                        self.tot_purchase_val, self.tot_sales_val, self.tot_gross_profit, 
-                        self.tot_interest_cost, self.tot_net_profit, self.avg_days
-                    ]
-                }
-                
-                import pandas as pd
-                with pd.ExcelWriter(file_path, engine='openpyxl') as writer:
-                    pd.DataFrame(data).to_excel(writer, sheet_name="Detailed Profit Analysis", index=False)
-                    pd.DataFrame(summary_data).to_excel(writer, sheet_name="Summary Stats", index=False)
-                
+                summary_rows = [
+                    {"Metric": "Total Purchase Value", "Value": self.tot_purchase_val},
+                    {"Metric": "Total Sales Value", "Value": self.tot_sales_val},
+                    {"Metric": "Total Gross Profit", "Value": self.tot_gross_profit},
+                    {"Metric": "Total Interest Cost", "Value": self.tot_interest_cost},
+                    {"Metric": "Total Net Profit", "Value": self.tot_net_profit},
+                    {"Metric": "Average Days in Stock", "Value": self.avg_days},
+                ]
+                from utils.excel_utils import write_xlsx_dicts
+                write_xlsx_dicts(file_path, [
+                    ("Detailed Profit Analysis", data),
+                    ("Summary Stats", summary_rows),
+                ])
+
                 QMessageBox.information(self, "Success", "Excel report exported successfully!")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to export Excel: {e}")
@@ -1386,140 +1384,138 @@ class ReportsView(QWidget):
 
         session = Session()
         try:
-            import pandas as pd
-            with pd.ExcelWriter(file_path, engine='openpyxl') as writer:
-                # 1. Stock
-                if self.chk_stock.isChecked():
-                    prods = session.query(Product).all()
-                    data = [{
-                        "Product ID": p.id,
-                        "Product Code": p.product_code or "N/A",
-                        "Product Name": p.name,
-                        "Brand": p.brand,
-                        "Model": p.model,
-                        "IMEI Number": p.imei or "N/A",
-                        "Purchase Price (₹)": p.purchase_price,
-                        "Selling Price (₹)": p.selling_price,
-                        "Stock Qty": p.stock_qty,
-                        "Total Value (₹)": p.stock_qty * p.purchase_price
-                    } for p in prods]
-                    pd.DataFrame(data).to_excel(writer, sheet_name="Current Stock", index=False)
+            from utils.excel_utils import write_xlsx_dicts
+            dict_sheets = []
+            # 1. Stock
+            if self.chk_stock.isChecked():
+                prods = session.query(Product).all()
+                data = [{
+                    "Product ID": p.id,
+                    "Product Code": p.product_code or "N/A",
+                    "Product Name": p.name,
+                    "Brand": p.brand,
+                    "Model": p.model,
+                    "IMEI Number": p.imei or "N/A",
+                    "Purchase Price (₹)": p.purchase_price,
+                    "Selling Price (₹)": p.selling_price,
+                    "Stock Qty": p.stock_qty,
+                    "Total Value (₹)": p.stock_qty * p.purchase_price
+                } for p in prods]
+                dict_sheets.append(("Current Stock", data, ["Product ID", "Product Code", "Product Name", "Brand", "Model", "IMEI Number", "Purchase Price (₹)", "Selling Price (₹)", "Stock Qty", "Total Value (₹)"]))
 
-                    # Godown Stock breakdown
-                    godown_stocks = session.query(GodownStock).join(Godown).join(Product).all()
-                    g_data = [{
-                        "Godown Code": gs.godown.code,
-                        "Godown Name": gs.godown.name,
-                        "Product Code": gs.product.product_code or "N/A",
-                        "Product Name": gs.product.name,
-                        "Category": gs.product.category or "N/A",
-                        "Unit": gs.product.unit or "Pcs",
-                        "Stock in Godown": gs.stock_qty,
-                        "Total Shop Stock": gs.product.stock_qty
-                    } for gs in godown_stocks if gs.stock_qty > 0]
-                    if g_data:
-                        pd.DataFrame(g_data).to_excel(writer, sheet_name="Godown Stock Register", index=False)
+                godown_stocks = session.query(GodownStock).join(Godown).join(Product).all()
+                g_data = [{
+                    "Godown Code": gs.godown.code,
+                    "Godown Name": gs.godown.name,
+                    "Product Code": gs.product.product_code or "N/A",
+                    "Product Name": gs.product.name,
+                    "Category": gs.product.category or "N/A",
+                    "Unit": gs.product.unit or "Pcs",
+                    "Stock in Godown": gs.stock_qty,
+                    "Total Shop Stock": gs.product.stock_qty
+                } for gs in godown_stocks if gs.stock_qty > 0]
+                if g_data:
+                    dict_sheets.append(("Godown Stock Register", g_data))
 
-                # 2. Sales
-                if self.chk_sales.isChecked():
-                    sales = session.query(SalesMaster).all()
-                    data = [{
-                        "Invoice Number": s.invoice_number,
-                        "Date": s.date.strftime("%Y-%m-%d"),
-                        "Customer Name": s.customer.name,
-                        "Customer Contact": s.customer.mobile,
-                        "Total Amount (₹)": s.total_amount,
-                        "Paid Amount (₹)": s.paid_amount,
-                        "Balance Outstanding (₹)": s.balance_receivable
-                    } for s in sales]
-                    pd.DataFrame(data).to_excel(writer, sheet_name="Sales Registry", index=False)
+            # 2. Sales
+            if self.chk_sales.isChecked():
+                sales = session.query(SalesMaster).all()
+                data = [{
+                    "Invoice Number": s.invoice_number,
+                    "Date": s.date.strftime("%Y-%m-%d"),
+                    "Customer Name": s.customer.name if s.customer else "Walk-in",
+                    "Customer Contact": s.customer.mobile if s.customer else "-",
+                    "Total Amount (₹)": s.total_amount,
+                    "Paid Amount (₹)": s.paid_amount,
+                    "Balance Outstanding (₹)": s.balance_receivable
+                } for s in sales]
+                dict_sheets.append(("Sales Registry", data, ["Invoice Number", "Date", "Customer Name", "Customer Contact", "Total Amount (₹)", "Paid Amount (₹)", "Balance Outstanding (₹)"]))
 
-                    # Sales Returns
-                    sr_masters = session.query(SalesReturnMaster).all()
-                    sr_data = [{
-                        "Return Number": sr.return_number,
-                        "Date": sr.date.strftime("%Y-%m-%d"),
-                        "Customer Name": sr.customer.name,
-                        "Customer Contact": sr.customer.mobile,
-                        "Total Amount (₹)": sr.total_amount,
-                        "Refund Paid (₹)": sr.refund_amount,
-                        "Balance Adjusted (₹)": sr.balance_deducted,
-                        "Ref Invoice": sr.sales.invoice_number if sr.sales else "N/A"
-                    } for sr in sr_masters]
-                    pd.DataFrame(sr_data).to_excel(writer, sheet_name="Sales Returns", index=False)
+                sr_masters = session.query(SalesReturnMaster).all()
+                sr_data = [{
+                    "Return Number": sr.return_number,
+                    "Date": sr.date.strftime("%Y-%m-%d"),
+                    "Customer Name": sr.customer.name if sr.customer else "Walk-in",
+                    "Customer Contact": sr.customer.mobile if sr.customer else "-",
+                    "Total Amount (₹)": sr.total_amount,
+                    "Refund Paid (₹)": sr.refund_amount,
+                    "Balance Adjusted (₹)": sr.balance_deducted,
+                    "Ref Invoice": sr.sales.invoice_number if sr.sales else "N/A"
+                } for sr in sr_masters]
+                dict_sheets.append(("Sales Returns", sr_data, ["Return Number", "Date", "Customer Name", "Customer Contact", "Total Amount (₹)", "Refund Paid (₹)", "Balance Adjusted (₹)", "Ref Invoice"]))
 
-                # 3. Purchases
-                if self.chk_purchases.isChecked():
-                    purchases = session.query(PurchaseMaster).all()
-                    data = [{
-                        "Invoice Number": p.invoice_number,
-                        "Date": p.date.strftime("%Y-%m-%d"),
-                        "Supplier Name": p.supplier.name,
-                        "Supplier Contact": p.supplier.mobile,
-                        "Total Amount (₹)": p.total_amount,
-                        "Paid Amount (₹)": p.paid_amount,
-                        "Balance Outstanding (₹)": p.balance_payable
-                    } for p in purchases]
-                    pd.DataFrame(data).to_excel(writer, sheet_name="Purchase Registry", index=False)
+            # 3. Purchases
+            if self.chk_purchases.isChecked():
+                purchases = session.query(PurchaseMaster).all()
+                data = [{
+                    "Invoice Number": p.invoice_number,
+                    "Date": p.date.strftime("%Y-%m-%d"),
+                    "Supplier Name": p.supplier.name if p.supplier else "-",
+                    "Supplier Contact": p.supplier.mobile if p.supplier else "-",
+                    "Total Amount (₹)": p.total_amount,
+                    "Paid Amount (₹)": p.paid_amount,
+                    "Balance Outstanding (₹)": p.balance_payable
+                } for p in purchases]
+                dict_sheets.append(("Purchase Registry", data, ["Invoice Number", "Date", "Supplier Name", "Supplier Contact", "Total Amount (₹)", "Paid Amount (₹)", "Balance Outstanding (₹)"]))
 
-                    # Purchase Returns
-                    pr_masters = session.query(PurchaseReturnMaster).all()
-                    pr_data = [{
-                        "Return Number": pr.return_number,
-                        "Date": pr.date.strftime("%Y-%m-%d"),
-                        "Supplier Name": pr.supplier.name,
-                        "Supplier Contact": pr.supplier.mobile,
-                        "Total Amount (₹)": pr.total_amount,
-                        "Refund Received (₹)": pr.refund_received,
-                        "Balance Adjusted (₹)": pr.balance_deducted,
-                        "Ref Bill": pr.purchase.invoice_number if pr.purchase else "N/A"
-                    } for pr in pr_masters]
-                    pd.DataFrame(pr_data).to_excel(writer, sheet_name="Purchase Returns", index=False)
+                pr_masters = session.query(PurchaseReturnMaster).all()
+                pr_data = [{
+                    "Return Number": pr.return_number,
+                    "Date": pr.date.strftime("%Y-%m-%d"),
+                    "Supplier Name": pr.supplier.name if pr.supplier else "-",
+                    "Supplier Contact": pr.supplier.mobile if pr.supplier else "-",
+                    "Total Amount (₹)": pr.total_amount,
+                    "Refund Received (₹)": pr.refund_received,
+                    "Balance Adjusted (₹)": pr.balance_deducted,
+                    "Ref Bill": pr.purchase.invoice_number if pr.purchase else "N/A"
+                } for pr in pr_masters]
+                dict_sheets.append(("Purchase Returns", pr_data, ["Return Number", "Date", "Supplier Name", "Supplier Contact", "Total Amount (₹)", "Refund Received (₹)", "Balance Adjusted (₹)", "Ref Bill"]))
 
-                # 4. Services
-                if self.chk_services.isChecked():
-                    jobs = session.query(ServiceJob).all()
-                    data = [{
-                        "Job Card #": j.job_number,
-                        "Date Logged": j.created_at.strftime("%Y-%m-%d %H:%M"),
-                        "Customer Name": j.customer_name,
-                        "Contact Mobile": j.mobile,
-                        "Device Detail": j.device_model,
-                        "Device ID": j.imei or "-",
-                        "Assigned Tech": j.technician or "-",
-                        "Repair Status": j.status,
-                        "Service Cost (₹)": j.service_charge,
-                        "Total Billing (₹)": j.total_amount,
-                        "Amount Paid (₹)": j.paid_amount,
-                        "Remaining Balance (₹)": j.balance
-                    } for j in jobs]
-                    pd.DataFrame(data).to_excel(writer, sheet_name="Repair Jobs", index=False)
+            # 4. Services
+            if self.chk_services.isChecked():
+                jobs = session.query(ServiceJob).all()
+                data = [{
+                    "Job Card #": j.job_number,
+                    "Date Logged": j.created_at.strftime("%Y-%m-%d %H:%M"),
+                    "Customer Name": j.customer_name,
+                    "Contact Mobile": j.mobile,
+                    "Device Detail": j.device_model,
+                    "Device ID": j.imei or "-",
+                    "Assigned Tech": j.technician or "-",
+                    "Repair Status": j.status,
+                    "Service Cost (₹)": j.service_charge,
+                    "Total Billing (₹)": j.total_amount,
+                    "Amount Paid (₹)": j.paid_amount,
+                    "Remaining Balance (₹)": j.balance
+                } for j in jobs]
+                dict_sheets.append(("Repair Jobs", data, ["Job Card #", "Date Logged", "Customer Name", "Contact Mobile", "Device Detail", "Device ID", "Assigned Tech", "Repair Status", "Service Cost (₹)", "Total Billing (₹)", "Amount Paid (₹)", "Remaining Balance (₹)"]))
 
-                # 5. Customer Outstanding
-                if self.chk_receivables.isChecked():
-                    custs = session.query(Customer).filter(Customer.outstanding_balance != 0).all()
-                    data = [{
-                        "Customer ID": c.id,
-                        "Customer Name": c.name,
-                        "Contact Number": c.mobile,
-                        "Billing Address": c.address or "-",
-                        "GSTIN": c.gst or "-",
-                        "Receivables Balance (₹)": c.outstanding_balance
-                    } for c in custs]
-                    pd.DataFrame(data).to_excel(writer, sheet_name="Customer Receivables", index=False)
+            # 5. Customer Outstanding
+            if self.chk_receivables.isChecked():
+                custs = session.query(Customer).filter(Customer.outstanding_balance != 0).all()
+                data = [{
+                    "Customer ID": c.id,
+                    "Customer Name": c.name,
+                    "Contact Number": c.mobile,
+                    "Billing Address": c.address or "-",
+                    "GSTIN": c.gst or "-",
+                    "Receivables Balance (₹)": c.outstanding_balance
+                } for c in custs]
+                dict_sheets.append(("Customer Receivables", data, ["Customer ID", "Customer Name", "Contact Number", "Billing Address", "GSTIN", "Receivables Balance (₹)"]))
 
-                # 6. Supplier Outstanding
-                if self.chk_payables.isChecked():
-                    supps = session.query(Supplier).filter(Supplier.outstanding_balance != 0).all()
-                    data = [{
-                        "Supplier ID": s.id,
-                        "Supplier Name": s.name,
-                        "Contact Number": s.mobile,
-                        "Billing Address": s.address or "-",
-                        "Payables Balance (₹)": s.outstanding_balance
-                    } for s in supps]
-                    pd.DataFrame(data).to_excel(writer, sheet_name="Supplier Payables", index=False)
+            # 6. Supplier Outstanding
+            if self.chk_payables.isChecked():
+                supps = session.query(Supplier).filter(Supplier.outstanding_balance != 0).all()
+                data = [{
+                    "Supplier ID": s.id,
+                    "Supplier Name": s.name,
+                    "Contact Number": s.mobile,
+                    "Billing Address": s.address or "-",
+                    "Payables Balance (₹)": s.outstanding_balance
+                } for s in supps]
+                dict_sheets.append(("Supplier Payables", data, ["Supplier ID", "Supplier Name", "Contact Number", "Billing Address", "Payables Balance (₹)"]))
 
+            write_xlsx_dicts(file_path, dict_sheets)
             QMessageBox.information(self, "Success", f"Data exported successfully to:\n{file_path}")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to export data to Excel: {e}")
@@ -2640,7 +2636,7 @@ class ReportsView(QWidget):
 
         session = Session()
         try:
-            import pandas as pd
+            from utils.excel_utils import write_xlsx_dicts
             from_dt = self.gst_from_date.date().toPython()
             to_dt = self.gst_to_date.date().toPython()
 
@@ -2678,7 +2674,6 @@ class ReportsView(QWidget):
                     "Total GST": getattr(s, 'total_gst', 0.0) or 0.0,
                     "Invoice Total": s.total_amount
                 })
-            df_gstr1 = pd.DataFrame(gstr1_list)
 
             # Map GSTR-2
             gstr2_list = []
@@ -2695,63 +2690,9 @@ class ReportsView(QWidget):
                     "Total GST": getattr(p, 'total_gst', 0.0) or 0.0,
                     "Invoice Total": p.total_amount
                 })
-            df_gstr2 = pd.DataFrame(gstr2_list)
 
-            # Compute Slab-wise breakdown for 0%, 5%, 12%, 18%, 28%
             slabs = [0.0, 5.0, 12.0, 18.0, 28.0]
             slab_labels = {0.0: "0% (Exempt/Nil)", 5.0: "5%", 12.0: "12%", 18.0: "18%", 28.0: "28%"}
-            sales_slab = {r: {"taxable": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total_gst": 0.0} for r in slabs}
-            purch_slab = {r: {"taxable": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total_gst": 0.0} for r in slabs}
-
-            for s in sales:
-                gst_type = getattr(s, 'gst_type', 'CGST+SGST')
-                for item in s.items:
-                    r_raw = float(getattr(item, 'gst_rate', 0.0) or 0.0)
-                    r_match = min(slabs, key=lambda x: abs(x - r_raw))
-                    stored_taxable = getattr(item, 'taxable_value', None)
-                    if stored_taxable is not None and stored_taxable > 0:
-                        i_taxable = float(stored_taxable)
-                        i_tax = float(getattr(item, 'tax_amount', 0.0) or 0.0)
-                        i_cgst = float(getattr(item, 'cgst_amount', 0.0) or 0.0)
-                        i_sgst = float(getattr(item, 'sgst_amount', 0.0) or 0.0)
-                        i_igst = float(getattr(item, 'igst_amount', 0.0) or 0.0)
-                    else:
-                        calc = calculate_gst_line(
-                            item.rate, item.qty, r_raw, gst_type, gst_enabled=True,
-                            discount=getattr(item, 'discount', 0.0) or 0.0,
-                            tax_mode=effective_sale_tax_mode(s)
-                        )
-                        i_taxable = calc["taxable_value"]
-                        i_tax = calc["tax_amount"]
-                        i_cgst = calc["cgst_amount"]
-                        i_sgst = calc["sgst_amount"]
-                        i_igst = calc["igst_amount"]
-
-                    sales_slab[r_match]["taxable"] += i_taxable
-                    sales_slab[r_match]["cgst"] += i_cgst
-                    sales_slab[r_match]["sgst"] += i_sgst
-                    sales_slab[r_match]["igst"] += i_igst
-                    sales_slab[r_match]["total_gst"] += i_tax
-
-            for p in purchases:
-                gst_type = getattr(p, 'gst_type', 'CGST+SGST')
-                for item in p.items:
-                    r_raw = float(getattr(item, 'gst_rate', 0.0) or 0.0)
-                    r_match = min(slabs, key=lambda x: abs(x - r_raw))
-                    i_taxable = getattr(item, 'taxable_value', 0.0) or (item.qty * item.rate)
-                    if i_taxable < 0:
-                        i_taxable = 0.0
-                    i_tax = getattr(item, 'tax_amount', 0.0) or (i_taxable * (r_match / 100.0))
-                    i_cgst = getattr(item, 'cgst_amount', 0.0) or (i_tax / 2.0 if gst_type == 'CGST+SGST' else 0.0)
-                    i_sgst = getattr(item, 'sgst_amount', 0.0) or (i_tax / 2.0 if gst_type == 'CGST+SGST' else 0.0)
-                    i_igst = getattr(item, 'igst_amount', 0.0) or (i_tax if gst_type != 'CGST+SGST' else 0.0)
-
-                    purch_slab[r_match]["taxable"] += i_taxable
-                    purch_slab[r_match]["cgst"] += i_cgst
-                    purch_slab[r_match]["sgst"] += i_sgst
-                    purch_slab[r_match]["igst"] += i_igst
-                    purch_slab[r_match]["total_gst"] += i_tax
-
             from ui.reports.accounting_tabs import build_gst_compliance_data
             comp = build_gst_compliance_data(session, from_dt, to_dt)
             sales_slab = comp["sales_slab"]
@@ -2776,9 +2717,7 @@ class ReportsView(QWidget):
                     "Total Input ITC (₹)": p_d["total_gst"],
                     "Net GST Position (₹)": net_p
                 })
-            df_slabs = pd.DataFrame(slab_list)
 
-            # Consolidated Summary (Net of Credit & Debit Notes)
             total_taxable_s = comp["net_s_taxable"]
             total_gst_s = comp["net_s_gst"]
             total_taxable_p = comp["net_p_taxable"]
@@ -2792,20 +2731,19 @@ class ReportsView(QWidget):
                 {"Metric": "Inward Supplies (Purchases Net of Debit Notes) - Input GST Credit (ITC)", "Amount (₹)": total_gst_p},
                 {"Metric": "Net Position (Output Tax - ITC)", "Amount (₹)": net_payable}
             ]
-            df_summary = pd.DataFrame(summary_data)
 
-            # Write to Excel Sheets
-            with pd.ExcelWriter(file_path, engine='xlsxwriter') as writer:
-                df_summary.to_excel(writer, sheet_name="Consolidated Summary", index=False)
-                pd.DataFrame(comp["gstr3b_rows"]).to_excel(writer, sheet_name="GSTR-3B Summary", index=False)
-                df_slabs.to_excel(writer, sheet_name="GST Slabs (0-28%)", index=False)
-                df_gstr1.to_excel(writer, sheet_name="GSTR-1 (Sales)", index=False)
-                df_gstr2.to_excel(writer, sheet_name="GSTR-2 (Purchases)", index=False)
-                pd.DataFrame(comp["b2b_rows"]).to_excel(writer, sheet_name="GSTR-1 B2B", index=False)
-                pd.DataFrame(comp["b2cl_rows"]).to_excel(writer, sheet_name="GSTR-1 B2CL", index=False)
-                pd.DataFrame(comp["b2cs_rows"]).to_excel(writer, sheet_name="GSTR-1 B2CS", index=False)
-                pd.DataFrame(comp["cdnr_rows"]).to_excel(writer, sheet_name="Credit & Debit Notes", index=False)
-                pd.DataFrame(comp["hsn_rows"]).to_excel(writer, sheet_name="HSN Summary", index=False)
+            write_xlsx_dicts(file_path, [
+                ("Consolidated Summary", summary_data),
+                ("GSTR-3B Summary", comp["gstr3b_rows"], ["Section", "Taxable Value", "IGST", "CGST", "SGST", "Total Tax"]),
+                ("GST Slabs (0-28%)", slab_list),
+                ("GSTR-1 (Sales)", gstr1_list, ["Invoice Number", "Invoice Date", "Customer Name", "Customer GSTIN", "Taxable Value", "CGST", "SGST", "IGST", "Total GST", "Invoice Total"]),
+                ("GSTR-2 (Purchases)", gstr2_list, ["Invoice Number", "Invoice Date", "Supplier Name", "Supplier GSTIN", "Taxable Value", "CGST", "SGST", "IGST", "Total GST", "Invoice Total"]),
+                ("GSTR-1 B2B", comp["b2b_rows"]),
+                ("GSTR-1 B2CL", comp["b2cl_rows"]),
+                ("GSTR-1 B2CS", comp["b2cs_rows"]),
+                ("Credit & Debit Notes", comp["cdnr_rows"]),
+                ("HSN Summary", comp["hsn_rows"]),
+            ])
 
             QMessageBox.information(self, "Success", f"GST Excel Return successfully written to:\n{file_path}")
 

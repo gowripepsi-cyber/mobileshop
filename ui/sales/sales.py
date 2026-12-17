@@ -110,13 +110,7 @@ class SalesView(QWidget):
         top_title_row.addSpacing(8)
         pdf_copies_lbl = QLabel("Print Copy:")
         pdf_copies_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #475569;")
-        self.pdf_copies_combo = QComboBox()
-        self.pdf_copies_combo.addItem("Original & Duplicate", "both")
-        self.pdf_copies_combo.addItem("Original Only", "original")
-        self.pdf_copies_combo.addItem("80mm Thermal POS", "thermal")
-        self.pdf_copies_combo.setStyleSheet("QComboBox { min-height: 26px; max-height: 26px; padding: 2px 8px; font-size: 11.5px; }")
-        self.pdf_copies_combo.setMinimumWidth(155)
-        self.pdf_copies_combo.view().setMinimumWidth(175)
+        self.pdf_copies_combo = self._create_pdf_copies_combo()
         self.pdf_copies_combo.currentIndexChanged.connect(self.on_pdf_copies_changed)
         top_title_row.addWidget(pdf_copies_lbl)
         top_title_row.addWidget(self.pdf_copies_combo)
@@ -784,29 +778,34 @@ class SalesView(QWidget):
         self.update_product_code_completer()
 
     def update_product_code_completer(self):
-        if not hasattr(self, 'products_cache') or not self.products_cache:
+        if not hasattr(self, 'products_cache') or not hasattr(self, 'product_code_input'):
             return
+        from models import ProductSerial
         session = Session()
         try:
-            sel_godown_id = self.godown_combo.currentData() if hasattr(self, 'godown_combo') else None
+            sel_pid = self.product_combo.currentData() if hasattr(self, 'product_combo') else None
+            sel_gid = self.godown_combo.currentData() if hasattr(self, 'godown_combo') else None
+            q = session.query(ProductSerial).filter_by(status="InStock")
+            if sel_pid:
+                q = q.filter(ProductSerial.product_id == sel_pid)
+            if sel_gid is not None:
+                q = q.filter((ProductSerial.godown_id == sel_gid) | (ProductSerial.godown_id == None))
+            serials = q.order_by(ProductSerial.id.desc()).limit(300).all()
             codes = []
-            for p in self.products_cache.values():
-                if p.product_code:
-                    bm = getattr(p, 'brand_model', None) or getattr(p, 'brand', '') or ''
-                    if bm and bm.lower() not in p.name.lower():
-                        name_str = f"{p.name} ({bm})"
-                    else:
-                        name_str = f"{p.name}"
+            for ps in serials:
+                p = self.products_cache.get(ps.product_id)
+                if not p:
+                    continue
+                price_str = format_inr(p.selling_price or 0.0, symbol=True)
+                codes.append(f"{ps.serial_no} | {p.name} | Sale Price: {price_str}")
 
-                    loc_stock = get_location_stock(session, sel_godown_id, p.id)
-                    stock_str = f"{float(loc_stock or 0.0):g} {p.unit or 'Pcs'}"
-                    price_str = format_inr(p.selling_price or 0.0, symbol=True)
-                    codes.append(f"{p.product_code} | {name_str} | Stock: {stock_str} | Sale Price: {price_str}")
-
-            completer = setup_wide_completer(self.product_code_input, codes, self, min_width=580)
-            completer.activated[str].connect(self.handle_product_code_entry)
+            if codes:
+                completer = setup_wide_completer(self.product_code_input, codes, self, min_width=520)
+                completer.activated[str].connect(self.handle_product_code_entry)
+            else:
+                self.product_code_input.setCompleter(None)
         except Exception as e:
-            print(f"Error updating sales product completer: {e}")
+            print(f"Error updating sales serial completer: {e}")
         finally:
             session.close()
 
@@ -977,14 +976,15 @@ class SalesView(QWidget):
                     self.unit_combo.setCurrentIndex(idx)
             self.unit_combo.blockSignals(False)
 
-    def update_rate_on_product_change(self):
+    def update_rate_on_product_change(self, preserve_serial=False):
         prod_id = self.product_combo.currentData()
         if prod_id and hasattr(self, 'products_cache') and prod_id in self.products_cache:
             prod = self.products_cache[prod_id]
             self.rate_input.setValue(prod.selling_price or 0.0)
-            # Sync product code input for visual feedback
-            if prod.product_code:
-                self.product_code_input.setText(prod.product_code)
+            # Do not overwrite unit Serial Number with master Product Code
+            if not preserve_serial:
+                self.product_code_input.clear()
+                self.update_product_code_completer()
 
             session = Session()
             try:
@@ -1072,38 +1072,50 @@ class SalesView(QWidget):
             self.qty_input.setFocus()
             self.qty_input.selectAll()
             return
-        code = text
-        if " | " in text:
-            code = text.split(" | ")[0].strip()
-        elif " - " in text:
-            code = text.split(" - ")[0].strip()
-            
+        code = text.split(" | ")[0].strip() if " | " in text else text
+
+        from models import ProductSerial
         found_product = None
+        is_unit_serial = False
+        sess_sn = Session()
+        try:
+            ps = sess_sn.query(ProductSerial).filter_by(serial_no=code, status="InStock").first()
+            if ps and ps.product_id in self.products_cache:
+                found_product = self.products_cache[ps.product_id]
+                is_unit_serial = True
+        finally:
+            sess_sn.close()
+
+        if found_product and is_unit_serial:
+            self.product_combo.blockSignals(True)
+            self.product_combo.select_product_id(found_product.id)
+            self.product_combo.blockSignals(False)
+            self.update_rate_on_product_change(preserve_serial=True)
+            self.product_code_input.setText(code)
+            QTimer.singleShot(0, lambda c=code: self.product_code_input.setText(c))
+            self.qty_input.setFocus()
+            self.qty_input.selectAll()
+            return
+
+        # If a product is already selected, treat typed text as unit serial number
+        if self.product_combo.currentData():
+            self.qty_input.setFocus()
+            self.qty_input.selectAll()
+            return
+
         for p in self.products_cache.values():
             p_code = (p.product_code or "").strip()
             p_bar = (getattr(p, "barcode", "") or "").strip()
             if p_code == code or (p_bar and p_bar == code):
                 found_product = p
                 break
-        if not found_product:
-            from models import ProductSerial
-            sess_sn = Session()
-            try:
-                ps = sess_sn.query(ProductSerial).filter_by(serial_no=code, status="InStock").first()
-                if ps and ps.product_id in self.products_cache:
-                    found_product = self.products_cache[ps.product_id]
-            finally:
-                sess_sn.close()
         if found_product:
-            code_val = code if code != (found_product.barcode or "").strip() else (found_product.product_code or code)
-            self.product_code_input.setText(code_val)
-            QTimer.singleShot(0, lambda: self.product_code_input.setText(code_val))
             self.product_combo.select_product_id(found_product.id)
-            self.update_rate_on_product_change()
+            self.product_code_input.clear()
             self.qty_input.setFocus()
             self.qty_input.selectAll()
         else:
-            QMessageBox.warning(self, "Serial Number Not Found", f"Serial Number '{code}' Not Found.")
+            QMessageBox.warning(self, "Serial Number Not Found", f"InStock Serial Number '{code}' Not Found.")
             self.product_code_input.selectAll()
             self.product_code_input.setFocus()
 
@@ -2243,12 +2255,17 @@ class SalesView(QWidget):
             totals_layout.addRow("Balance Receivable:", QLabel(f"₹{format_inr(sale.balance_receivable)}"))
             dlg_layout.addWidget(totals_frame)
             
-            # Bottom Buttons (Print Invoice & Close)
+            # Bottom Buttons (Print Copy Selector, Print Invoice & Close)
             btn_layout = QHBoxLayout()
+            copy_lbl = QLabel("Print Copy:")
+            copy_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #475569;")
+            dlg_copies_combo = self._create_pdf_copies_combo(self.current_pdf_copies())
+            btn_layout.addWidget(copy_lbl)
+            btn_layout.addWidget(dlg_copies_combo)
             btn_layout.addStretch()
             
             print_btn = QPushButton("Print Invoice")
-            print_btn.clicked.connect(lambda: self.print_sales_invoice(sale_id))
+            print_btn.clicked.connect(lambda: self.print_sales_invoice(sale_id, pdf_copies=dlg_copies_combo.currentData()))
             btn_layout.addWidget(print_btn)
             
             close_btn = QPushButton("Close")
@@ -2264,7 +2281,21 @@ class SalesView(QWidget):
         finally:
             session.close()
 
-    def print_sales_invoice(self, sale_id):
+    def _create_pdf_copies_combo(self, default_mode=None):
+        combo = QComboBox()
+        combo.addItem("Original & Duplicate", "both")
+        combo.addItem("Original Only", "original")
+        combo.addItem("80mm Thermal POS", "thermal")
+        combo.setStyleSheet("QComboBox { min-height: 26px; max-height: 26px; padding: 2px 8px; font-size: 11.5px; }")
+        combo.setMinimumWidth(155)
+        combo.view().setMinimumWidth(175)
+        if default_mode:
+            idx = combo.findData(default_mode)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        return combo
+
+    def print_sales_invoice(self, sale_id, pdf_copies=None):
         session = Session()
         try:
             sale = session.query(SalesMaster).get(sale_id)
@@ -2321,6 +2352,8 @@ class SalesView(QWidget):
                 })
 
             pdf_data = self._build_invoice_pdf_data(session, sale, pdf_items, sale.customer)
+            if pdf_copies is not None:
+                pdf_data["pdf_copies"] = pdf_copies
 
             from database import get_company_invoices_dir
             inv_dir = get_company_invoices_dir()
