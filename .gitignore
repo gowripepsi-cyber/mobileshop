@@ -32,5 +32,6 @@ scratch/
 # Reports/Excel
 *.xlsx
 
-# PyInstaller Build Cache
+# PyInstaller Build Cache & Output
 build/
+dist/

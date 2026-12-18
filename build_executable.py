@@ -24,13 +24,19 @@ def build():
     res = subprocess.run(cmd)
 
     if res.returncode == 0:
-        exe_path = os.path.abspath(os.path.join("dist", "Mobile Shop Management System.exe"))
+        bundle_dir = os.path.abspath(os.path.join("dist", "Mobile Shop Management System"))
+        exe_path = os.path.join(bundle_dir, "Mobile Shop Management System.exe")
         print("\n" + "=" * 60)
         print("BUILD SUCCESSFUL!")
+        print(f"Bundle folder: {bundle_dir}")
         print(f"Executable output: {exe_path}")
-        if os.path.exists(exe_path):
-            size_mb = os.path.getsize(exe_path) / (1024 * 1024)
-            print(f"File Size: {size_mb:.2f} MB")
+        if os.path.exists(bundle_dir):
+            total_bytes = sum(
+                os.path.getsize(os.path.join(r, fn))
+                for r, _, fns in os.walk(bundle_dir)
+                for fn in fns
+            )
+            print(f"Bundle Folder Size: {total_bytes / (1024 * 1024):.2f} MB")
         print("=" * 60)
     else:
         print("\nBUILD FAILED with exit code:", res.returncode)

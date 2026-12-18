@@ -36,10 +36,9 @@ from utils.ui_helpers import setup_password_toggle
 # SHA-256 digests of authorized vendor portal credentials
 VENDOR_USER_HASH = "630ba09448af522154f38ef7685ef1f44b0f3e9430f80829a03ce24f400f3754"
 VENDOR_PASS_HASHES = {
-    "eb81458ed6233107869846cba983748999d33ed7bbaa275d376dd1e87a485d66",
-    "79bb8b115d58e709b5db5bf9a6913eaa8bdb8c77f5f2c3db75b8eba473f7670c",
+    "5c943b0e71a7116a3dcfe8a1a163b829006d4fab0f98ef345eca50cc025ccfe4",
 }
-VENDOR_PASS_HASH = "eb81458ed6233107869846cba983748999d33ed7bbaa275d376dd1e87a485d66"
+VENDOR_PASS_HASH = "5c943b0e71a7116a3dcfe8a1a163b829006d4fab0f98ef345eca50cc025ccfe4"
 
 def init_history_db():
     db_path = os.path.join(manager.get_storage_dir(), "vendor_history.db")
