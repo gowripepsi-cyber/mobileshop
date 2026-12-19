@@ -1,11 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os, sys
 
 block_cipher = None
+_py3t = os.path.join(sys.base_prefix, 'abi3t-compat', 'python3t.dll')
+_extra_bins = [(_py3t, '.')] if os.path.exists(_py3t) else []
 
 a = Analysis(
     ['main.py'],
     pathex=['.'],
-    binaries=[],
+    binaries=_extra_bins,
     datas=[
         ('icon.ico', '.'),
         ('assets/calendar.png', 'assets'),
